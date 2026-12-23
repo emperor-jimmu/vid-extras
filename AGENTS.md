@@ -74,7 +74,6 @@ Extras organized into: `trailers/`, `behind the scenes/`, `deleted scenes/`, `fe
 - `tmp_downloads/` - Temporary download dir, cleaned up on exit
 - `tui_log.txt` - Log mirror when `--tui` is active
 - `root_dir/.cache/tvdb_ids/{tmdb_id}.json` - TMDB→TVDB ID mapping cache (no TTL)
-- `series_dir/.cache/` - TTL-based TMDB/TVDB metadata cache per series
 - `series_dir/specials_exclude.json` - Optional user file listing Season 0 episode numbers to skip
 
 ## Architecture
@@ -124,9 +123,6 @@ Extras organized into: `trailers/`, `behind the scenes/`, `deleted scenes/`, `fe
 | `title_matching.rs` | YouTube result filtering; Roman numeral / superscript normalization |
 | `retry.rs` | `retry_with_backoff(max_retries, base_delay_ms, op)` with exponential backoff |
 | `monitor_policy.rs` | Season 0 episode monitoring; reads `specials_exclude.json` for manual exclusions |
-| `season_pack.rs` | Extracts zip/rar/7z/tar.gz season pack archives |
-| `season_zero_import.rs` | Scans series folder for existing `S00Exx` files to skip re-downloads |
-| `series_cache.rs` | TTL-based disk cache for TMDB/TVDB metadata per series |
 | `special_searcher.rs` | Builds ordered YouTube search queries per TVDB special episode (incl. OVA variants) |
 | `special_validator.rs` | Scores/selects best YouTube candidate via title similarity + duration matching |
 

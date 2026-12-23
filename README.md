@@ -714,9 +714,6 @@ src/
 │   ├── monitor_policy.rs - YouTube monitoring policy
 │   ├── orchestrator.rs - Discovery orchestration
 │   ├── retry.rs     - Retry logic
-│   ├── season_pack.rs - Season pack extraction
-│   ├── season_zero_import.rs - Season 0 import
-│   ├── series_cache.rs - Series metadata caching
 │   ├── specials.rs - Season 0 specials via TVDB + candidate selection
 │   ├── series_tmdb.rs - Series TMDB discovery
 │   ├── series_youtube.rs - Series YouTube discovery
