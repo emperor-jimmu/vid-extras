@@ -24,11 +24,14 @@ Create `config.cfg` in the working directory (prompted on first run, saved with 
 ```json
 {
   "tmdb_api_key": "...",           // Required for all runs
-  "tvdb_api_key": "...",           // Required only for --specials
+  "tvdb_api_key": "...",           // Required for --specials and --sources tvdb
   "cookies_from_browser": "chrome",// Optional; overridden by --cookies-from-browser CLI
-  "vimeo_access_token": "..."      // Required only for --sources vimeo
+  "vimeo_access_token": "...",     // Required only for --sources vimeo
+  "trakt_client_id": "..."         // Required only for --sources trakt
 }
 ```
+
+Reddit discovery (`--sources reddit`) drives a browser through the Playwright CLI (`npx playwright cli`), so it needs Node.js + Playwright (`npx playwright install chromium`).
 
 **Environment variables:**
 - `TMDB_API_KEY` - Fallback for `tmdb_api_key` when `config.cfg` is absent
@@ -56,7 +59,7 @@ Create `config.cfg` in the working directory (prompted on first run, saved with 
 | `--json-progress` | — | false | Emit line-delimited JSON progress events to stdout |
 | `--tui` | — | false | Enable split-pane ratatui TUI with per-thread log panels |
 
-**Available `--sources` values:** `tmdb`, `archive`, `dailymotion`, `youtube`, `vimeo`, `bilibili`
+**Available `--sources` values:** `tmdb`, `archive`, `dailymotion`, `youtube`, `vimeo`, `bilibili`, `tvdb`, `trakt`, `peertube`, `niconico`, `reddit`
 
 **Mutually exclusive:** `--series-only` / `--movies-only`, `--all` / `--sources`
 
@@ -74,6 +77,7 @@ Extras organized into: `trailers/`, `behind the scenes/`, `deleted scenes/`, `fe
 - `tmp_downloads/` - Temporary download dir, cleaned up on exit
 - `tui_log.txt` - Log mirror when `--tui` is active
 - `root_dir/.cache/tvdb_ids/{tmdb_id}.json` - TMDB→TVDB ID mapping cache (no TTL)
+- `.cache/reddit_browser/` - Persistent Playwright browser profile for Reddit (challenge clearance)
 - `series_dir/specials_exclude.json` - Optional user file listing Season 0 episode numbers to skip
 
 ## Architecture
@@ -108,8 +112,14 @@ Extras organized into: `trailers/`, `behind the scenes/`, `deleted scenes/`, `fe
 |------|-------------|
 | `orchestrator.rs` | One `Discovery` module: query in, candidates + per-source report out; owns fan-out, dedupe, limits, KinoCheck fallback |
 | `specials.rs` | Season 0 specials: TVDB metadata + candidate selection |
-| `tmdb.rs` | TMDB `/movie/{id}/videos` (trailers, featurettes, BTS, deleted scenes, interviews) |
-| `series_tmdb.rs` | TMDB `/tv/{id}/videos` + season-specific videos |
+|`tmdb.rs`|TMDB `/movie/{id}/videos` (trailers, featurettes, BTS, deleted scenes, interviews)|
+|`tmdb_auth.rs`|Shared TMDB auth: v3 keys via `api_key` query param, v4 JWT tokens via Bearer header|
+|`series_tmdb.rs`|TMDB `/tv/{id}/videos` + season-specific `/tv/{id}/season/{n}/videos`|
+|`thetvdb.rs`|TheTVDB trailers from extended endpoints for movies, series, and seasons|
+|`trakt.rs`|Trakt search + `/movies|shows/{id}/videos` (requires client ID)|
+|`peertube.rs`|SepiaSearch PeerTube federated video search (keyless)|
+|`niconico.rs`|Niconico Snapshot Search API (keyless, requires User-Agent)|
+|`reddit.rs`|Reddit link-post search via Playwright CLI persistent browser profile|
 | `youtube.rs` | yt-dlp `--flat-playlist` YouTube search for movie extras |
 | `series_youtube.rs` | YouTube search for TV series extras |
 | `archive.rs` | Internet Archive full-text search |

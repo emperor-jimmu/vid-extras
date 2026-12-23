@@ -1,6 +1,10 @@
 // Dailymotion discoverer — searches the Dailymotion REST API for movie/series extras.
 // No authentication required. Rate-limited to 1 req/sec between page requests.
 // See: https://api.dailymotion.com/videos?search={query}&fields=id,title,duration,url
+//
+// Dailymotion API v2 (https://api.dailymotion.com/v2) exposes profile-owned
+// video listings but no global video search, so discovery stays on this
+// legacy search endpoint until v2 offers an equivalent.
 
 use crate::error::DiscoveryError;
 use crate::models::{ContentCategory, SourceType, VideoSource};

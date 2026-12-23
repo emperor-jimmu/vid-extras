@@ -418,7 +418,9 @@ mod tests {
 
         let _discovery = Discovery::new(DiscoveryConfig {
             tmdb_api_key: "tmdb_key".to_string(),
+            tvdb_api_key: None,
             vimeo_access_token: "token".to_string(),
+            trakt_client_id: String::new(),
             cookies_from_browser: None,
             kinocheck_request_count: Arc::new(AtomicU32::new(0)),
         });

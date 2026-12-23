@@ -85,9 +85,7 @@ impl TmdbSeriesDiscoverer {
         debug!("Searching TMDB for series: {} {:?}", title, year);
 
         let response = retry_with_backoff(3, 500, || async {
-            self.client
-                .get(&url)
-                .bearer_auth(&self.api_key)
+            super::tmdb_auth::get(&self.client, &url, &self.api_key)
                 .send()
                 .await
                 .map_err(|e| {
@@ -127,13 +125,29 @@ impl TmdbSeriesDiscoverer {
         series_id: u64,
     ) -> Result<Vec<VideoSource>, DiscoveryError> {
         let url = format!("https://api.themoviedb.org/3/tv/{}/videos", series_id);
+        let videos = self.fetch_videos(&url).await?;
+        Ok(Self::videos_to_sources(videos, None))
+    }
 
-        debug!("Fetching TMDB series videos for series ID: {}", series_id);
+    /// Discover season-level videos (trailers, recaps, featurettes) from TMDB.
+    pub async fn discover_season_extras(
+        &self,
+        series_id: u64,
+        season: u8,
+    ) -> Result<Vec<VideoSource>, DiscoveryError> {
+        let url = format!(
+            "https://api.themoviedb.org/3/tv/{}/season/{}/videos",
+            series_id, season
+        );
+        let videos = self.fetch_videos(&url).await?;
+        Ok(Self::videos_to_sources(videos, Some(season)))
+    }
+
+    async fn fetch_videos(&self, url: &str) -> Result<Vec<TmdbVideo>, DiscoveryError> {
+        debug!("Fetching TMDB videos from: {}", url);
 
         let response = retry_with_backoff(3, 500, || async {
-            self.client
-                .get(&url)
-                .bearer_auth(&self.api_key)
+            super::tmdb_auth::get(&self.client, url, &self.api_key)
                 .send()
                 .await
                 .map_err(|e| {
@@ -161,15 +175,16 @@ impl TmdbSeriesDiscoverer {
             "Found {} videos from TMDB for series",
             videos_result.results.len()
         );
+        Ok(videos_result.results)
+    }
 
-        // Convert TMDB videos to candidates
-        let sources: Vec<VideoSource> = videos_result
-            .results
+    fn videos_to_sources(videos: Vec<TmdbVideo>, season: Option<u8>) -> Vec<VideoSource> {
+        videos
             .into_iter()
             .filter(|v| v.site == "YouTube") // Only YouTube videos are downloadable
             .filter_map(|v| {
                 Self::map_tmdb_type(&v.video_type).map(|category| VideoSource {
-                    season_number: None, // Series-level extras have no season
+                    season_number: season,
                     category,
                     title: v.name,
                     url: format!("https://www.youtube.com/watch?v={}", v.key),
@@ -177,10 +192,7 @@ impl TmdbSeriesDiscoverer {
                     duration_secs: None,
                 })
             })
-            .collect();
-
-        info!("Discovered {} series-level extras from TMDB", sources.len());
-        Ok(sources)
+            .collect()
     }
 
     /// Map TMDB video type to content category
@@ -189,6 +201,7 @@ impl TmdbSeriesDiscoverer {
             "Trailer" => Some(ContentCategory::Trailer),
             "Teaser" => Some(ContentCategory::Trailer),
             "Behind the Scenes" => Some(ContentCategory::BehindTheScenes),
+            "Deleted Scene" => Some(ContentCategory::DeletedScene),
             "Featurette" => Some(ContentCategory::Featurette),
             "Bloopers" => Some(ContentCategory::Featurette),
             "Interview" => Some(ContentCategory::Interview),
@@ -204,13 +217,11 @@ impl TmdbSeriesDiscoverer {
 
 impl CandidateSource for TmdbSeriesDiscoverer {
     async fn discover(&self, query: &DiscoveryQuery) -> Result<Vec<VideoSource>, DiscoveryError> {
-        // TMDB has no season-scoped videos endpoint in use here.
-        if query.season.is_some() {
-            return Ok(Vec::new());
-        }
-
         match self.search_series(&query.title, query.year).await? {
-            Some(series_id) => self.discover_series_extras(series_id).await,
+            Some(series_id) => match query.season {
+                Some(season) => self.discover_season_extras(series_id, season).await,
+                None => self.discover_series_extras(series_id).await,
+            },
             None => Ok(Vec::new()),
         }
     }
@@ -259,8 +270,10 @@ mod tests {
 
     #[test]
     fn test_map_tmdb_type_deleted_scene() {
-        // Deleted Scene is not mapped for series (only for movies)
-        assert_eq!(TmdbSeriesDiscoverer::map_tmdb_type("Deleted Scene"), None);
+        assert_eq!(
+            TmdbSeriesDiscoverer::map_tmdb_type("Deleted Scene"),
+            Some(ContentCategory::DeletedScene)
+        );
     }
 
     #[test]

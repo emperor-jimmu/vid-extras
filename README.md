@@ -9,7 +9,7 @@ A Rust-based automation tool for enriching Jellyfin movie libraries by discoveri
 
 ### Movies & TV Series Support
 
-- **Multi-source content discovery**: Automatically finds extras from TMDB, Archive.org, YouTube, Vimeo, Dailymotion, and Bilibili
+- **Multi-source content discovery**: Automatically finds extras from TMDB, TheTVDB, Trakt, Archive.org, YouTube, Vimeo, Dailymotion, Bilibili, PeerTube, Niconico, and Reddit
 - **Movie extras**: Trailers, behind-the-scenes footage, deleted scenes, featurettes, interviews
 - **TV series extras**: Series-level and season-specific bonus content
 - **Season 0 specials**: Discover and organize official special episodes
@@ -46,6 +46,13 @@ The following tools must be installed and available in your system PATH:
    - Installation: https://ffmpeg.org/download.html
    - Verify: `ffmpeg -version` (should show libx265 or hevc_nvenc/hevc_qsv support)
 
+3. **Node.js + Playwright** (optional, only for `--sources reddit`)
+   - Reddit blocks plain HTTP clients, so the Reddit source drives a browser via the Playwright CLI
+   - Verify: `npx playwright --version`
+   - First run: `npx playwright install chromium`
+   - The source uses a persistent profile at `.cache/reddit_browser`. If Reddit shows its bot challenge, open the profile once in a headed browser, clear the challenge, and close it:
+     `npx playwright cli -s=extras-reddit open --headed --persistent --profile .cache/reddit_browser https://www.reddit.com`
+
 ### Configuration
 
 #### TMDB API Key
@@ -81,6 +88,17 @@ You can also manually create the config file:
 ```
 
 A sample configuration file is provided as `config.cfg.example` for reference.
+
+Optional credentials (all in `config.cfg`):
+
+| Key | Required for |
+|---|---|
+| `tvdb_api_key` | `--specials` and `--sources tvdb` (TheTVDB trailers) |
+| `trakt_client_id` | `--sources trakt` (free app client ID from https://trakt.tv/oauth/applications) |
+| `vimeo_access_token` | `--sources vimeo` (Personal Access Token) |
+| `cookies_from_browser` | yt-dlp browser cookies (e.g. `chrome`, `firefox`, `edge`); needed for YouTube/Bilibili when bot detection is active |
+
+The tool prompts for a missing key/token when the corresponding source is selected and saves it to `config.cfg`.
 
 **Option 2: Using Environment Variable**
 
@@ -135,8 +153,9 @@ Arguments:
 Options:
   -f, --force              Ignore done markers and reprocess all items
   --sources <SOURCES>     Discovery sources to query (comma-separated or repeated flags)
-                          [default: tmdb,youtube] [possible values: tmdb, archive, dailymotion,
-                          youtube, vimeo, bilibili]
+                          [default: tmdb,archive,dailymotion,youtube]
+                          [possible values: tmdb, archive, dailymotion, youtube, vimeo, bilibili,
+                          tvdb, trakt, peertube, niconico, reddit]
   --all                   Use all available discovery sources
   -c, --concurrency <N>   Maximum number of items to process concurrently [default: 2]
   -v, --verbose           Enable verbose logging output
@@ -161,14 +180,19 @@ Options:
 
 ### Available Discovery Sources
 
-- **tmdb** - TheMovieDB official content (trailers, behind-the-scenes, deleted scenes, featurettes, interviews). Primary source for official content.
+- **tmdb** - TheMovieDB official content (trailers, behind-the-scenes, deleted scenes, featurettes, interviews; movies, series, and season-level videos). Primary source for official content.
+- **tvdb** - TheTVDB trailers for movies and series (including per-season trailers). Requires `tvdb_api_key`.
+- **trakt** - Trakt video listings (trailers, teasers, clips, featurettes). Requires `trakt_client_id`.
 - **archive** - Archive.org (historical EPK content for movies before 2010)
 - **dailymotion** - Dailymotion video platform
 - **youtube** - YouTube community uploads with smart filtering (excludes shorts, reviews, reactions, etc.)
 - **vimeo** - Vimeo video platform
 - **bilibili** - Bilibili Chinese video platform
+- **peertube** - PeerTube federated search via SepiaSearch
+- **niconico** - Niconico video search
+- **reddit** - Reddit link-post search via Playwright (requires Node.js + Playwright; see Requirements)
 
-Default sources are `tmdb,youtube`. Use `--all` to enable all sources or specify individual sources with `--sources tmdb,archive,youtube`.
+Default sources are `tmdb,archive,dailymotion,youtube`. Use `--all` to enable all sources or specify individual sources with `--sources tmdb,archive,youtube`.
 
 ### TUI Mode
 
@@ -492,10 +516,13 @@ The tool automatically detects whether each folder contains a movie or TV series
    - Skips folders with `done.ext` marker (unless `--force` is used)
 
 2. **Discovery**: Queries multiple sources for extra content (configurable via `--sources` or `--all`)
-   - **TMDB**: Official trailers, behind-the-scenes, deleted scenes, featurettes
-   - **Archive.org**: Historical EPK content for movies before 2010
+   - **TMDB**: Official trailers, behind-the-scenes, deleted scenes, featurettes, plus season-level videos
+   - **TheTVDB**: Extended metadata trailers for movies and series
+   - **Trakt**: Trailer, teaser, clip, and featurette listings
+   - **Archive.org**: Historical EPK content
    - **YouTube**: Community-uploaded extras with smart filtering
    - **Vimeo**, **Dailymotion**, **Bilibili**: Additional video platforms
+   - **PeerTube** (SepiaSearch), **Niconico**, **Reddit**: Additional federated/community sources
 
 3. **Downloading**: Downloads discovered videos using yt-dlp
    - Sequential downloads within each movie

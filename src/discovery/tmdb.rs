@@ -66,9 +66,7 @@ impl TmdbDiscoverer {
         debug!("Searching TMDB for: {} ({})", title, year);
 
         let response = super::retry_with_backoff(3, 500, || async {
-            self.client
-                .get(&url)
-                .bearer_auth(&self.api_key)
+            super::tmdb_auth::get(&self.client, &url, &self.api_key)
                 .send()
                 .await
                 .map_err(|e| {
@@ -108,9 +106,7 @@ impl TmdbDiscoverer {
         debug!("Fetching TMDB videos for movie ID: {}", movie_id);
 
         let response = super::retry_with_backoff(3, 500, || async {
-            self.client
-                .get(&url)
-                .bearer_auth(&self.api_key)
+            super::tmdb_auth::get(&self.client, &url, &self.api_key)
                 .send()
                 .await
                 .map_err(|e| {
@@ -149,6 +145,7 @@ impl TmdbDiscoverer {
             "Bloopers" => Some(ContentCategory::Featurette),
             "Interview" => Some(ContentCategory::Interview),
             "Short" => Some(ContentCategory::Short),
+            "Clip" => Some(ContentCategory::Featurette),
             _ => {
                 debug!("Unknown TMDB video type: {}", tmdb_type);
                 None

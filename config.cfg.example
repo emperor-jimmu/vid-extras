@@ -1,5 +1,7 @@
 {
   "tmdb_api_key": "your_tmdb_api_key_here",
   "tvdb_api_key": "your_tvdb_api_key_here",
-  "cookies_from_browser": "chrome"
+  "cookies_from_browser": "chrome",
+  "trakt_client_id": "your_trakt_client_id_here",
+  "vimeo_access_token": "your_vimeo_access_token_here"
 }

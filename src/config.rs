@@ -24,6 +24,10 @@ pub struct Config {
     /// SECURITY: Must never be logged, printed, or interpolated into log messages.
     #[serde(default)]
     pub vimeo_access_token: Option<String>,
+    /// Trakt API client ID for opt-in Trakt discovery.
+    /// SECURITY: Must never be logged, printed, or interpolated into log messages.
+    #[serde(default)]
+    pub trakt_client_id: Option<String>,
 }
 
 impl Config {
@@ -172,6 +176,7 @@ impl Config {
                     tvdb_api_key: None,
                     cookies_from_browser: None,
                     vimeo_access_token: None,
+                    trakt_client_id: None,
                 };
 
                 // Save the new config
@@ -268,6 +273,52 @@ impl Config {
 
         Ok(config)
     }
+
+    /// Prompt user for a Trakt API client ID via CLI
+    pub fn prompt_for_trakt_client_id() -> Result<String, ConfigError> {
+        println!("\n{}", "Trakt Client ID Required".to_uppercase());
+        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        println!("To discover extras from Trakt, you need a free Trakt API app.");
+        println!("\nHow to get your Client ID:");
+        println!("  1. Visit: https://trakt.tv/oauth/applications");
+        println!("  2. Create a new application");
+        println!("  3. Copy the 'Client ID' value");
+        println!("\nYour Client ID will be saved to config.cfg for future use.");
+        println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n");
+
+        print!("Enter your Trakt Client ID: ");
+        io::stdout().flush().map_err(ConfigError::IoError)?;
+
+        let mut client_id = String::new();
+        io::stdin()
+            .read_line(&mut client_id)
+            .map_err(ConfigError::IoError)?;
+
+        let client_id = client_id.trim().to_string();
+
+        if client_id.is_empty() {
+            return Err(ConfigError::EmptyApiKey);
+        }
+
+        Ok(client_id)
+    }
+
+    /// Load or create configuration, optionally prompting for a Trakt client ID
+    pub fn load_or_create_with_trakt(require_client_id: bool) -> Result<Self, ConfigError> {
+        let config_path = Self::default_path();
+        let mut config = Self::load_or_create()?;
+
+        if require_client_id && config.trakt_client_id.is_none() {
+            log::info!("Trakt client ID required but not found in config");
+            let client_id = Self::prompt_for_trakt_client_id()?;
+            config.trakt_client_id = Some(client_id);
+
+            config.save(&config_path)?;
+            println!("\n✓ Configuration updated and saved to {:?}", config_path);
+        }
+
+        Ok(config)
+    }
 }
 
 #[cfg(test)]
@@ -285,6 +336,7 @@ mod tests {
             tvdb_api_key: None,
             cookies_from_browser: None,
             vimeo_access_token: None,
+            trakt_client_id: None,
         };
 
         // Save config
@@ -328,6 +380,7 @@ mod tests {
             tvdb_api_key: None,
             cookies_from_browser: None,
             vimeo_access_token: None,
+            trakt_client_id: None,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -350,6 +403,7 @@ mod tests {
             tvdb_api_key: Some("tvdb_key".to_string()),
             cookies_from_browser: None,
             vimeo_access_token: None,
+            trakt_client_id: None,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -380,6 +434,7 @@ mod tests {
             tvdb_api_key: None,
             cookies_from_browser: None,
             vimeo_access_token: None,
+            trakt_client_id: None,
         };
 
         config
@@ -401,6 +456,7 @@ mod tests {
             tvdb_api_key: None,
             cookies_from_browser: None,
             vimeo_access_token: Some("pat_abc123".to_string()),
+            trakt_client_id: None,
         };
 
         let json = serde_json::to_string(&config).unwrap();
@@ -432,11 +488,37 @@ mod tests {
             tvdb_api_key: None,
             cookies_from_browser: None,
             vimeo_access_token: Some("pat_xyz".to_string()),
+            trakt_client_id: None,
         };
 
         config.save(&config_path).unwrap();
         let loaded = Config::load(&config_path).unwrap();
         assert_eq!(loaded.vimeo_access_token, Some("pat_xyz".to_string()));
+    }
+
+    #[test]
+    fn test_config_trakt_client_id_default_none() {
+        let json = r#"{"tmdb_api_key":"key"}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(config.trakt_client_id, None);
+    }
+
+    #[test]
+    fn test_config_save_and_load_with_trakt_client_id() {
+        let temp_dir = TempDir::new().unwrap();
+        let config_path = temp_dir.path().join("config.cfg");
+
+        let config = Config {
+            tmdb_api_key: "tmdb_key".to_string(),
+            tvdb_api_key: None,
+            cookies_from_browser: None,
+            vimeo_access_token: None,
+            trakt_client_id: Some("trakt_client_123".to_string()),
+        };
+
+        config.save(&config_path).unwrap();
+        let loaded = Config::load(&config_path).unwrap();
+        assert_eq!(loaded.trakt_client_id, Some("trakt_client_123".to_string()));
     }
 }
 
@@ -459,6 +541,7 @@ mod property_tests {
                 tvdb_api_key: tvdb_key.clone(),
                 cookies_from_browser: None,
                 vimeo_access_token: vimeo_key.clone(),
+                trakt_client_id: None,
             };
 
             // Serialize to JSON

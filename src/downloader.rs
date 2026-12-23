@@ -177,7 +177,9 @@ impl Downloader {
             .arg("--quiet") // Reduce output noise
             .arg("--no-warnings") // Suppress warnings
             .arg("--remote-components")
-            .arg("ejs:github"); // Download JS challenge solver from GitHub
+            .arg("ejs:github") // Download JS challenge solver from GitHub
+            .arg("--js-runtimes")
+            .arg("node"); // yt-dlp enables only deno by default
 
         // Pass browser cookies when configured to bypass bot-detection
         if let Some(browser) = &self.cookies_from_browser {
@@ -583,7 +585,16 @@ impl Downloader {
         let output = match timeout(
             Duration::from_secs(30),
             Command::new("yt-dlp")
-                .args(["--dump-json", "--no-playlist", "--quiet", url])
+                .args([
+                    "--dump-json",
+                    "--no-playlist",
+                    "--quiet",
+                    "--remote-components",
+                    "ejs:github",
+                    "--js-runtimes",
+                    "node",
+                    url,
+                ])
                 .output(),
         )
         .await
@@ -674,6 +685,10 @@ impl Downloader {
             "--skip-download",
             "--no-playlist",
             "--quiet",
+            "--remote-components",
+            "ejs:github",
+            "--js-runtimes",
+            "node",
             "-o",
             &output_template_str,
             url,

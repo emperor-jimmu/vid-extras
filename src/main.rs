@@ -126,12 +126,35 @@ fn load_vimeo_token(sources: &[Source]) -> String {
     }
 }
 
+fn load_trakt_client_id(sources: &[Source]) -> String {
+    if sources.contains(&Source::Trakt) {
+        match Config::load_or_create_with_trakt(true) {
+            Ok(cfg) => cfg.trakt_client_id.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("\n✗ Failed to load Trakt Client ID");
+                eprintln!("  Error: {}", e);
+                eprintln!("\nPlease ensure:");
+                eprintln!("  • A Trakt Client ID is configured in config.cfg");
+                eprintln!("    (You will be prompted to enter it)");
+                eprintln!("\nHow to get a Trakt Client ID:");
+                eprintln!("  1. Visit: https://trakt.tv/oauth/applications");
+                eprintln!("  2. Create a new application");
+                eprintln!("  3. Copy the Client ID");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        String::new()
+    }
+}
+
 fn create_orchestrator(
     config: &extras_fetcher::cli::CliConfig,
     tmdb_api_key: String,
     tvdb_api_key: Option<String>,
     cookies_from_browser: Option<String>,
     vimeo_access_token: String,
+    trakt_client_id: String,
 ) -> Orchestrator {
     Orchestrator::new(OrchestratorConfig {
         root_dir: config.root_directory.clone(),
@@ -151,6 +174,7 @@ fn create_orchestrator(
             cookies_from_browser,
             dry_run: config.dry_run,
             vimeo_access_token,
+            trakt_client_id,
         },
     })
     .expect("Failed to create orchestrator")
@@ -187,7 +211,8 @@ async fn main() {
         }
     };
 
-    let (tvdb_api_key, config_cookies) = load_tvdb_config(config.specials);
+    let (tvdb_api_key, config_cookies) =
+        load_tvdb_config(config.specials || config.sources.contains(&Source::Tvdb));
     let cookies_from_browser = config.cookies_from_browser.clone().or(config_cookies);
 
     if let Some(ref browser) = cookies_from_browser {
@@ -195,6 +220,7 @@ async fn main() {
     }
 
     let vimeo_access_token = load_vimeo_token(&config.sources);
+    let trakt_client_id = load_trakt_client_id(&config.sources);
 
     let mut display = config.clone();
     display.cookies_from_browser = cookies_from_browser.clone();
@@ -206,6 +232,7 @@ async fn main() {
         tvdb_api_key,
         cookies_from_browser,
         vimeo_access_token,
+        trakt_client_id,
     );
 
     let mut progress = Progress::new();

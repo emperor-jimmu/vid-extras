@@ -15,9 +15,14 @@ use super::archive::ArchiveOrgDiscoverer;
 use super::bilibili::BilibiliDiscoverer;
 use super::dailymotion::DailymotionDiscoverer;
 use super::kinocheck::KinoCheckDiscoverer;
+use super::niconico::NiconicoDiscoverer;
+use super::peertube::PeerTubeDiscoverer;
+use super::reddit::RedditDiscoverer;
 use super::series_tmdb::TmdbSeriesDiscoverer;
 use super::series_youtube::YoutubeSeriesDiscoverer;
+use super::thetvdb::TvdbDiscoverer;
 use super::tmdb::TmdbDiscoverer;
+use super::trakt::TraktDiscoverer;
 use super::vimeo::VimeoDiscoverer;
 use super::youtube::YoutubeDiscoverer;
 
@@ -148,12 +153,14 @@ pub(crate) trait CandidateSource {
 /// Configuration for the discovery module.
 pub struct DiscoveryConfig {
     pub tmdb_api_key: String,
+    pub tvdb_api_key: Option<String>,
     pub vimeo_access_token: String,
+    pub trakt_client_id: String,
     pub cookies_from_browser: Option<String>,
     pub kinocheck_request_count: Arc<AtomicU32>,
 }
 
-/// Deep module: one interface, nine adapters behind it.
+/// Deep module: one interface, every source adapter behind it.
 pub struct Discovery {
     tmdb: TmdbDiscoverer,
     tmdb_series: TmdbSeriesDiscoverer,
@@ -164,6 +171,11 @@ pub struct Discovery {
     vimeo: VimeoDiscoverer,
     bilibili: BilibiliDiscoverer,
     kinocheck: KinoCheckDiscoverer,
+    tvdb: Option<TvdbDiscoverer>,
+    trakt: TraktDiscoverer,
+    peertube: PeerTubeDiscoverer,
+    niconico: NiconicoDiscoverer,
+    reddit: RedditDiscoverer,
     #[cfg(test)]
     stubs: Vec<(Source, Vec<VideoSource>)>,
 }
@@ -221,6 +233,14 @@ impl Discovery {
             vimeo: VimeoDiscoverer::new(config.vimeo_access_token),
             bilibili: BilibiliDiscoverer::new(config.cookies_from_browser),
             kinocheck: KinoCheckDiscoverer::new(config.kinocheck_request_count),
+            tvdb: config
+                .tvdb_api_key
+                .filter(|k| !k.trim().is_empty())
+                .map(TvdbDiscoverer::new),
+            trakt: TraktDiscoverer::new(config.trakt_client_id),
+            peertube: PeerTubeDiscoverer::new(),
+            niconico: NiconicoDiscoverer::new(),
+            reddit: RedditDiscoverer::new(),
             #[cfg(test)]
             stubs: Vec::new(),
         }
@@ -327,21 +347,45 @@ impl Discovery {
             (LibraryKind::Movie, Source::Dailymotion) => self.dailymotion.discover(query).await,
             (LibraryKind::Movie, Source::Vimeo) => self.vimeo.discover(query).await,
             (LibraryKind::Movie, Source::Bilibili) => self.bilibili.discover(query).await,
+            (LibraryKind::Movie, Source::Tvdb) => self.discover_tvdb(query).await,
+            (LibraryKind::Movie, Source::Trakt) => self.trakt.discover(query).await,
+            (LibraryKind::Movie, Source::Peertube) => self.peertube.discover(query).await,
+            (LibraryKind::Movie, Source::Niconico) => self.niconico.discover(query).await,
+            (LibraryKind::Movie, Source::Reddit) => self.reddit.discover(query).await,
             (LibraryKind::Series, Source::Tmdb) => self.tmdb_series.discover(query).await,
             (LibraryKind::Series, Source::Youtube) => self.youtube_series.discover(query).await,
             (LibraryKind::Series, Source::Dailymotion) => self.dailymotion.discover(query).await,
             (LibraryKind::Series, Source::Vimeo) => self.vimeo.discover(query).await,
+            (LibraryKind::Series, Source::Tvdb) => self.discover_tvdb(query).await,
+            (LibraryKind::Series, Source::Trakt) => self.trakt.discover(query).await,
+            (LibraryKind::Series, Source::Peertube) => self.peertube.discover(query).await,
+            (LibraryKind::Series, Source::Niconico) => self.niconico.discover(query).await,
+            (LibraryKind::Series, Source::Reddit) => self.reddit.discover(query).await,
             (LibraryKind::Series, Source::Archive | Source::Bilibili) => Ok(Vec::new()),
         }
     }
 
-    /// Whether a source serves this kind and scope. Series season queries are
-    /// YouTube-only; archive and Bilibili have no series search.
+    async fn discover_tvdb(
+        &self,
+        query: &DiscoveryQuery,
+    ) -> Result<Vec<VideoSource>, DiscoveryError> {
+        match &self.tvdb {
+            Some(tvdb) => tvdb.discover(query).await,
+            None => Err(DiscoveryError::ApiError(
+                "TheTVDB API key is not configured".to_string(),
+            )),
+        }
+    }
+
+    /// Whether a source serves this kind and scope. Series season queries use
+    /// sources with explicit season support; archive and Bilibili have no series search.
     fn supports(kind: LibraryKind, source: Source, season: Option<u8>) -> bool {
         match (kind, season) {
             (LibraryKind::Movie, None) => true,
             (LibraryKind::Movie, Some(_)) => false,
-            (LibraryKind::Series, Some(_)) => source == Source::Youtube,
+            (LibraryKind::Series, Some(_)) => {
+                matches!(source, Source::Youtube | Source::Tmdb | Source::Tvdb)
+            }
             (LibraryKind::Series, None) => !matches!(source, Source::Archive | Source::Bilibili),
         }
     }
@@ -354,6 +398,11 @@ impl Discovery {
             Source::Youtube => SourceType::YouTube,
             Source::Vimeo => SourceType::Vimeo,
             Source::Bilibili => SourceType::Bilibili,
+            Source::Tvdb => SourceType::TheTVDB,
+            Source::Trakt => SourceType::Trakt,
+            Source::Peertube => SourceType::PeerTube,
+            Source::Niconico => SourceType::Niconico,
+            Source::Reddit => SourceType::Reddit,
         }
     }
 
@@ -438,7 +487,9 @@ impl Discovery {
     fn with_stubs(stubs: Vec<(Source, Vec<VideoSource>)>) -> Self {
         let mut discovery = Self::new(DiscoveryConfig {
             tmdb_api_key: String::new(),
+            tvdb_api_key: None,
             vimeo_access_token: String::new(),
+            trakt_client_id: String::new(),
             cookies_from_browser: None,
             kinocheck_request_count: Arc::new(AtomicU32::new(0)),
         });
@@ -591,5 +642,27 @@ mod tests {
             .await;
         assert_eq!(season_report.source_results.len(), 1);
         assert_eq!(season_report.source_results[0].source, SourceType::YouTube);
+    }
+
+    #[tokio::test]
+    async fn test_season_queries_include_tmdb_and_tvdb() {
+        let discovery = Discovery::with_stubs(vec![
+            (Source::Tmdb, vec![]),
+            (Source::Tvdb, vec![]),
+            (Source::Trakt, vec![]),
+        ]);
+
+        let report = discovery
+            .discover(&[query(
+                LibraryKind::Series,
+                vec![Source::Tmdb, Source::Tvdb, Source::Trakt],
+            )
+            .for_season(1)])
+            .await;
+
+        let sources: Vec<SourceType> = report.source_results.iter().map(|r| r.source).collect();
+        assert!(sources.contains(&SourceType::TMDB));
+        assert!(sources.contains(&SourceType::TheTVDB));
+        assert!(!sources.contains(&SourceType::Trakt));
     }
 }

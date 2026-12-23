@@ -24,7 +24,7 @@ pub struct CliArgs {
     pub force: bool,
 
     /// Discovery sources to query (comma-separated or repeated flags)
-    /// Available: tmdb, archive, dailymotion, youtube, vimeo, bilibili
+    /// Available: tmdb, archive, dailymotion, youtube, vimeo, bilibili, tvdb, trakt, peertube, niconico, reddit
     #[arg(
         long,
         value_delimiter = ',',
@@ -32,7 +32,7 @@ pub struct CliArgs {
     )]
     pub sources: Vec<Source>,
 
-    /// Use all available discovery sources (equivalent to --sources tmdb,archive,dailymotion,youtube,vimeo)
+    /// Use all available discovery sources
     #[arg(long, conflicts_with = "sources")]
     pub all: bool,
 

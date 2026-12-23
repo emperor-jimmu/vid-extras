@@ -5,9 +5,9 @@
 //   - Title similarity ≥ 80% AND duration is within 10% tolerance
 //
 // When duplicates are found, the higher-tier source wins:
-//   Tier 1: TMDB, KinoCheck, TheTVDB
-//   Tier 2: Dailymotion, Vimeo, Archive.org
-//   Tier 3: YouTube, Bilibili
+//   Tier 1: TMDB, KinoCheck, TheTVDB, Trakt
+//   Tier 2: Dailymotion, Vimeo, Archive.org, PeerTube
+//   Tier 3: YouTube, Bilibili, Niconico, Reddit
 //
 // Within the same tier, the source that appears earlier in the active source list wins.
 
@@ -129,7 +129,7 @@ where
 
 /// Map a `SourceType` to its corresponding user-facing `Source` variant.
 ///
-/// KinoCheck and TheTVDB are not user-selectable sources, so they return `None`.
+/// KinoCheck is implicit and not user-selectable, so it returns `None`.
 fn source_type_to_source(st: &SourceType) -> Option<Source> {
     match st {
         SourceType::TMDB => Some(Source::Tmdb),
@@ -138,8 +138,13 @@ fn source_type_to_source(st: &SourceType) -> Option<Source> {
         SourceType::Dailymotion => Some(Source::Dailymotion),
         SourceType::Vimeo => Some(Source::Vimeo),
         SourceType::Bilibili => Some(Source::Bilibili),
+        SourceType::TheTVDB => Some(Source::Tvdb),
+        SourceType::Trakt => Some(Source::Trakt),
+        SourceType::PeerTube => Some(Source::Peertube),
+        SourceType::Niconico => Some(Source::Niconico),
+        SourceType::Reddit => Some(Source::Reddit),
         // Not user-selectable — no position in the active source list
-        SourceType::KinoCheck | SourceType::TheTVDB => None,
+        SourceType::KinoCheck => None,
     }
 }
 

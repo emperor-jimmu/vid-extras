@@ -127,6 +127,9 @@ impl YtDlpSearch {
             "--skip-download".to_string(),
             "--remote-components".to_string(),
             "ejs:github".to_string(),
+            // yt-dlp enables only deno by default; enable node as a fallback runtime.
+            "--js-runtimes".to_string(),
+            "node".to_string(),
             format!("{}{}:{}", platform.target_prefix(), limit, query),
         ];
         if let Some(browser) = &self.cookies_from_browser {

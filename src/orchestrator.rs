@@ -110,6 +110,8 @@ pub struct DiscoveryConfig {
     pub dry_run: bool,
     /// Vimeo personal access token
     pub vimeo_access_token: String,
+    /// Trakt API client ID
+    pub trakt_client_id: String,
 }
 
 impl DiscoveryConfig {
@@ -119,6 +121,7 @@ impl DiscoveryConfig {
             cookies_from_browser: None,
             dry_run: false,
             vimeo_access_token: String::new(),
+            trakt_client_id: String::new(),
         }
     }
 }
@@ -202,7 +205,9 @@ impl Orchestrator {
 
         let discovery = Discovery::new(crate::discovery::DiscoveryConfig {
             tmdb_api_key: config.tmdb_api_key.clone(),
+            tvdb_api_key: config.tvdb_api_key.clone(),
             vimeo_access_token: config.discovery.vimeo_access_token.clone(),
+            trakt_client_id: config.discovery.trakt_client_id.clone(),
             cookies_from_browser: config.discovery.cookies_from_browser.clone(),
             kinocheck_request_count: kinocheck_counter,
         });

@@ -168,18 +168,25 @@ pub enum Source {
     Vimeo,
     /// Bilibili video platform (opt-in)
     Bilibili,
+    /// TheTVDB trailers and extended metadata (opt-in)
+    Tvdb,
+    /// Trakt video listings (opt-in)
+    Trakt,
+    /// PeerTube federated search via SepiaSearch (opt-in)
+    Peertube,
+    /// Niconico video search (opt-in)
+    Niconico,
+    /// Reddit link search via Playwright (opt-in)
+    Reddit,
 }
 
 impl Source {
     /// Returns the deduplication priority tier (1 = highest)
     pub fn tier(&self) -> u8 {
         match self {
-            Source::Tmdb => 1,
-            Source::Archive => 2,
-            Source::Dailymotion => 2,
-            Source::Youtube => 3,
-            Source::Vimeo => 2,
-            Source::Bilibili => 3,
+            Source::Tmdb | Source::Tvdb | Source::Trakt => 1,
+            Source::Archive | Source::Dailymotion | Source::Vimeo | Source::Peertube => 2,
+            Source::Youtube | Source::Bilibili | Source::Niconico | Source::Reddit => 3,
         }
     }
 }
@@ -193,6 +200,11 @@ impl fmt::Display for Source {
             Source::Youtube => write!(f, "youtube"),
             Source::Vimeo => write!(f, "vimeo"),
             Source::Bilibili => write!(f, "bilibili"),
+            Source::Tvdb => write!(f, "tvdb"),
+            Source::Trakt => write!(f, "trakt"),
+            Source::Peertube => write!(f, "peertube"),
+            Source::Niconico => write!(f, "niconico"),
+            Source::Reddit => write!(f, "reddit"),
         }
     }
 }
@@ -216,6 +228,11 @@ pub fn all_sources() -> Vec<Source> {
         Source::Youtube,
         Source::Vimeo,
         Source::Bilibili,
+        Source::Tvdb,
+        Source::Trakt,
+        Source::Peertube,
+        Source::Niconico,
+        Source::Reddit,
     ]
 }
 
@@ -239,6 +256,14 @@ pub enum SourceType {
     Vimeo,
     /// Bilibili video platform
     Bilibili,
+    /// Trakt video listings
+    Trakt,
+    /// PeerTube federated search
+    PeerTube,
+    /// Niconico video search
+    Niconico,
+    /// Reddit link search
+    Reddit,
 }
 
 impl fmt::Display for SourceType {
@@ -252,6 +277,10 @@ impl fmt::Display for SourceType {
             SourceType::KinoCheck => write!(f, "KinoCheck"),
             SourceType::Vimeo => write!(f, "Vimeo"),
             SourceType::Bilibili => write!(f, "Bilibili"),
+            SourceType::Trakt => write!(f, "Trakt"),
+            SourceType::PeerTube => write!(f, "PeerTube"),
+            SourceType::Niconico => write!(f, "Niconico"),
+            SourceType::Reddit => write!(f, "Reddit"),
         }
     }
 }
@@ -264,11 +293,15 @@ impl SourceType {
             SourceType::TMDB => 1,
             SourceType::KinoCheck => 1,
             SourceType::TheTVDB => 1,
+            SourceType::Trakt => 1,
             SourceType::ArchiveOrg => 2,
             SourceType::Dailymotion => 2,
             SourceType::Vimeo => 2,
+            SourceType::PeerTube => 2,
             SourceType::YouTube => 3,
             SourceType::Bilibili => 3,
+            SourceType::Niconico => 3,
+            SourceType::Reddit => 3,
         }
     }
 }
@@ -540,6 +573,26 @@ mod tests {
         assert_eq!(SourceType::KinoCheck.to_string(), "KinoCheck");
         assert_eq!(SourceType::Vimeo.to_string(), "Vimeo");
         assert_eq!(SourceType::Bilibili.to_string(), "Bilibili");
+        assert_eq!(SourceType::Trakt.to_string(), "Trakt");
+        assert_eq!(SourceType::PeerTube.to_string(), "PeerTube");
+        assert_eq!(SourceType::Niconico.to_string(), "Niconico");
+        assert_eq!(SourceType::Reddit.to_string(), "Reddit");
+    }
+
+    #[test]
+    fn test_new_source_display_and_tiers() {
+        assert_eq!(Source::Tvdb.to_string(), "tvdb");
+        assert_eq!(Source::Trakt.to_string(), "trakt");
+        assert_eq!(Source::Peertube.to_string(), "peertube");
+        assert_eq!(Source::Niconico.to_string(), "niconico");
+        assert_eq!(Source::Reddit.to_string(), "reddit");
+        assert_eq!(Source::Tvdb.tier(), SourceType::TheTVDB.tier());
+        assert_eq!(Source::Trakt.tier(), SourceType::Trakt.tier());
+        assert_eq!(Source::Peertube.tier(), SourceType::PeerTube.tier());
+        assert_eq!(Source::Niconico.tier(), SourceType::Niconico.tier());
+        assert_eq!(Source::Reddit.tier(), SourceType::Reddit.tier());
+        assert!(all_sources().contains(&Source::Reddit));
+        assert!(!default_sources().contains(&Source::Reddit));
     }
 
     #[test]

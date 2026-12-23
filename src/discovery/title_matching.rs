@@ -283,33 +283,37 @@ pub fn mentions_sequel_number(video_title: &str, movie_title: &str) -> bool {
     let normalized_movie = normalize_title(movie_title);
 
     // Look for patterns like "rec 2", "rec2", "rec 3", "rec3", etc.
-    // We check for numbers 2-19 (sequels)
+    // We check for numbers 2-19 (sequels). A match followed by another digit is
+    // part of a year (e.g. "The Matrix 1999" matching "the matrix 19"), not a sequel.
     for num in 2..=19 {
         let with_space = format!("{} {}", normalized_movie, num);
-        let without_space = format!("{}{}", normalized_movie, num);
-
-        // Check if the pattern appears in the video title
-        // But make sure it's not part of a year like "(2007)"
-        if normalized_video.contains(&with_space)
-            || normalized_video_no_spaces.contains(&without_space)
-        {
-            // Additional check: make sure the number isn't part of a 4-digit year
-            // by checking if it's followed by more digits
-            let year_pattern = format!("{} {}0", normalized_movie, num);
-            let year_pattern_no_space = format!("{}{}0", normalized_movie, num);
-
-            if normalized_video.contains(&year_pattern)
-                || normalized_video_no_spaces.contains(&year_pattern_no_space)
-            {
-                // This looks like a year (e.g., "REC 2007"), not a sequel number
-                continue;
+        if let Some(pos) = normalized_video.find(&with_space) {
+            let followed_by_digit = normalized_video[pos + with_space.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+            if !followed_by_digit {
+                debug!(
+                    "Detected sequel number {} in '{}' (movie: '{}')",
+                    num, video_title, movie_title
+                );
+                return true;
             }
+        }
 
-            debug!(
-                "Detected sequel number {} in '{}' (movie: '{}')",
-                num, video_title, movie_title
-            );
-            return true;
+        let without_space = format!("{}{}", normalized_movie, num);
+        if let Some(pos) = normalized_video_no_spaces.find(&without_space) {
+            let followed_by_digit = normalized_video_no_spaces[pos + without_space.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit());
+            if !followed_by_digit {
+                debug!(
+                    "Detected sequel number {} in '{}' (movie: '{}')",
+                    num, video_title, movie_title
+                );
+                return true;
+            }
         }
     }
 
@@ -482,6 +486,12 @@ mod tests {
         assert!(mentions_sequel_number("REC 2 Trailer", "REC"));
         assert!(mentions_sequel_number("REC2 Behind the Scenes", "REC"));
         assert!(!mentions_sequel_number("REC Official Trailer", "REC"));
+        assert!(mentions_sequel_number("The Matrix 2 Trailer", "The Matrix"));
+        // A year after the title is not a sequel number.
+        assert!(!mentions_sequel_number(
+            "The Matrix 1999 Official Trailer",
+            "The Matrix"
+        ));
     }
 
     #[test]
