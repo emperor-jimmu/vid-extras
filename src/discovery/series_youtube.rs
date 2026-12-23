@@ -6,25 +6,25 @@ use log::{debug, error, info};
 
 use super::orchestrator::{CandidateSource, DiscoveryQuery};
 use super::title_matching;
+use super::ytdlp::{DEFAULT_SEARCH_LIMIT, Platform, Resolution, YtDlpSearch};
 
 /// YouTube content discoverer for TV series
 pub struct YoutubeSeriesDiscoverer {
-    /// Browser to source cookies from for bot-detection bypass (e.g. "chrome", "firefox")
-    cookies_from_browser: Option<String>,
+    search: YtDlpSearch,
 }
 
 impl YoutubeSeriesDiscoverer {
     /// Create a new YouTube series discoverer without cookie authentication
     pub fn new() -> Self {
         Self {
-            cookies_from_browser: None,
+            search: YtDlpSearch::new(None),
         }
     }
 
     /// Create a new YouTube series discoverer with browser cookie authentication
     pub fn with_cookies(browser: String) -> Self {
         Self {
-            cookies_from_browser: Some(browser),
+            search: YtDlpSearch::new(Some(browser)),
         }
     }
 
@@ -85,11 +85,11 @@ impl YoutubeSeriesDiscoverer {
     }
 
     /// Check if video is a YouTube Short (duration < 60s and vertical aspect ratio)
-    fn is_youtube_short(duration_secs: u32, width: u32, height: u32) -> bool {
+    fn is_youtube_short(duration_secs: u32, resolution: Option<Resolution>) -> bool {
         if duration_secs >= 60 {
             return false;
         }
-        height > width
+        resolution.is_some_and(|r| r.height > r.width)
     }
 
     /// Filter a video based on all criteria
@@ -97,8 +97,7 @@ impl YoutubeSeriesDiscoverer {
         video_title: &str,
         series_title: &str,
         duration_secs: u32,
-        width: u32,
-        height: u32,
+        resolution: Option<Resolution>,
     ) -> bool {
         // Check if series title is in video title (with normalization)
         if !title_matching::contains_movie_title(video_title, series_title) {
@@ -125,7 +124,7 @@ impl YoutubeSeriesDiscoverer {
         }
 
         // Check if it's a YouTube Short
-        if Self::is_youtube_short(duration_secs, width, height) {
+        if Self::is_youtube_short(duration_secs, resolution) {
             debug!("Excluding '{}' - detected as YouTube Short", video_title);
             return false;
         }
@@ -134,7 +133,7 @@ impl YoutubeSeriesDiscoverer {
         true
     }
 
-    /// Search YouTube using yt-dlp for a specific query
+    /// Search YouTube for a specific query
     async fn search_youtube(
         &self,
         query: &str,
@@ -142,100 +141,57 @@ impl YoutubeSeriesDiscoverer {
         category: ContentCategory,
         season_number: Option<u8>,
     ) -> Result<Vec<VideoSource>, DiscoveryError> {
-        let search_query = format!("ytsearch5:{}", query);
-
         debug!("Searching YouTube with query: {}", query);
 
-        // Execute yt-dlp to search and get video metadata
-        let mut cmd = tokio::process::Command::new("yt-dlp");
-        cmd.arg("--dump-json")
-            .arg("--no-playlist")
-            .arg("--skip-download")
-            .arg("--remote-components")
-            .arg("ejs:github")
-            .arg(&search_query);
-
-        // Pass browser cookies when configured to bypass bot-detection
-        if let Some(browser) = &self.cookies_from_browser {
-            cmd.arg("--cookies-from-browser").arg(browser);
-        }
-
-        let output = cmd.output().await.map_err(|e| {
-            error!("Failed to execute yt-dlp: {}", e);
-            DiscoveryError::YtDlpError(format!("Failed to execute yt-dlp: {}", e))
-        })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            error!("yt-dlp search failed: {}", stderr);
-            return Err(DiscoveryError::YtDlpError(format!(
-                "yt-dlp search failed: {}",
-                stderr
-            )));
-        }
-
-        // Parse JSON output (yt-dlp outputs one JSON object per line)
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let hits = self
+            .search
+            .search(Platform::YouTube, query, DEFAULT_SEARCH_LIMIT)
+            .await?;
         let mut sources = Vec::new();
 
-        for line in stdout.lines() {
-            if line.trim().is_empty() {
+        for hit in hits {
+            let Some(duration) = hit.duration_secs else {
+                debug!("Skipping '{}' - missing duration", hit.title);
                 continue;
-            }
+            };
 
-            match serde_json::from_str::<serde_json::Value>(line) {
-                Ok(json) => {
-                    // Extract video metadata
-                    let title = json["title"].as_str().unwrap_or("Unknown").to_string();
-                    let url = json["webpage_url"].as_str().unwrap_or("").to_string();
-                    let duration = json["duration"].as_u64().unwrap_or(0) as u32;
-                    let width = json["width"].as_u64().unwrap_or(1920) as u32;
-                    let height = json["height"].as_u64().unwrap_or(1080) as u32;
+            if Self::should_include_video(&hit.title, series_title, duration, hit.resolution) {
+                // Extract actual season number from title
+                let extracted_seasons = title_matching::extract_season_numbers(&hit.title);
 
-                    // Apply filtering
-                    if Self::should_include_video(&title, series_title, duration, width, height) {
-                        // Extract actual season number from title
-                        let extracted_seasons = title_matching::extract_season_numbers(&title);
-
-                        // Determine final season number:
-                        // - If doing a season-specific search (season_number is Some), only include
-                        //   videos that explicitly mention a season in their title
-                        // - If doing a series-level search (season_number is None), include all videos
-                        let final_season = if !extracted_seasons.is_empty() {
-                            Some(extracted_seasons[0])
-                        } else if season_number.is_some() {
-                            // Season-specific search but title doesn't mention season
-                            // Skip this video as it's likely general series content
-                            debug!(
-                                "Skipping '{}' - season-specific search but no season in title",
-                                title
-                            );
-                            continue;
-                        } else {
-                            // Series-level search, no season in title - that's fine
-                            None
-                        };
-
-                        let resolved_category =
-                            title_matching::infer_category_from_title(&title).unwrap_or(category);
-                        sources.push(VideoSource {
-                            season_number: final_season,
-                            category: resolved_category,
-                            title: title.clone(),
-                            url,
-                            source_type: SourceType::YouTube,
-                            duration_secs: Some(duration),
-                        });
-                        debug!(
-                            "Added YouTube video: {} (season: {:?})",
-                            title, final_season
-                        );
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to parse yt-dlp JSON output: {}", e);
+                // Determine final season number:
+                // - If doing a season-specific search (season_number is Some), only include
+                //   videos that explicitly mention a season in their title
+                // - If doing a series-level search (season_number is None), include all videos
+                let final_season = if !extracted_seasons.is_empty() {
+                    Some(extracted_seasons[0])
+                } else if season_number.is_some() {
+                    // Season-specific search but title doesn't mention season
+                    // Skip this video as it's likely general series content
+                    debug!(
+                        "Skipping '{}' - season-specific search but no season in title",
+                        hit.title
+                    );
                     continue;
-                }
+                } else {
+                    // Series-level search, no season in title - that's fine
+                    None
+                };
+
+                let resolved_category =
+                    title_matching::infer_category_from_title(&hit.title).unwrap_or(category);
+                sources.push(VideoSource {
+                    season_number: final_season,
+                    category: resolved_category,
+                    title: hit.title.clone(),
+                    url: hit.url,
+                    source_type: SourceType::YouTube,
+                    duration_secs: Some(duration),
+                });
+                debug!(
+                    "Added YouTube video: {} (season: {:?})",
+                    hit.title, final_season
+                );
             }
         }
 
@@ -540,19 +496,38 @@ mod tests {
         assert!(!YoutubeSeriesDiscoverer::is_duration_valid(0)); // Zero
     }
 
+    fn res(width: u32, height: u32) -> Option<Resolution> {
+        Some(Resolution { width, height })
+    }
+
     #[test]
     fn test_youtube_short_detection() {
         // YouTube Short: < 60s and vertical
-        assert!(YoutubeSeriesDiscoverer::is_youtube_short(30, 1080, 1920)); // Vertical
+        assert!(YoutubeSeriesDiscoverer::is_youtube_short(
+            30,
+            res(1080, 1920)
+        )); // Vertical
 
         // Not a short: >= 60s
-        assert!(!YoutubeSeriesDiscoverer::is_youtube_short(60, 1080, 1920));
+        assert!(!YoutubeSeriesDiscoverer::is_youtube_short(
+            60,
+            res(1080, 1920)
+        ));
 
         // Not a short: horizontal
-        assert!(!YoutubeSeriesDiscoverer::is_youtube_short(30, 1920, 1080));
+        assert!(!YoutubeSeriesDiscoverer::is_youtube_short(
+            30,
+            res(1920, 1080)
+        ));
 
         // Not a short: square
-        assert!(!YoutubeSeriesDiscoverer::is_youtube_short(30, 1080, 1080));
+        assert!(!YoutubeSeriesDiscoverer::is_youtube_short(
+            30,
+            res(1080, 1080)
+        ));
+
+        // Unknown resolution is not treated as a short
+        assert!(!YoutubeSeriesDiscoverer::is_youtube_short(30, None));
     }
 
     #[test]
@@ -562,8 +537,7 @@ mod tests {
             "Breaking Bad Season 1 Behind the Scenes",
             "Breaking Bad",
             600,
-            1920,
-            1080
+            res(1920, 1080)
         ));
     }
 
@@ -574,8 +548,7 @@ mod tests {
             "Game of Thrones Behind the Scenes",
             "Breaking Bad",
             600,
-            1920,
-            1080
+            res(1920, 1080)
         ));
     }
 
@@ -586,8 +559,7 @@ mod tests {
             "Breaking Bad Behind the Scenes",
             "Breaking Bad",
             20,
-            1920,
-            1080
+            res(1920, 1080)
         ));
 
         // Should exclude: duration too long
@@ -595,8 +567,7 @@ mod tests {
             "Breaking Bad Behind the Scenes",
             "Breaking Bad",
             2000,
-            1920,
-            1080
+            res(1920, 1080)
         ));
     }
 
@@ -607,8 +578,7 @@ mod tests {
             "Breaking Bad Review",
             "Breaking Bad",
             600,
-            1920,
-            1080
+            res(1920, 1080)
         ));
 
         // Should exclude: contains "Reaction"
@@ -616,8 +586,7 @@ mod tests {
             "Breaking Bad Reaction",
             "Breaking Bad",
             600,
-            1920,
-            1080
+            res(1920, 1080)
         ));
     }
 
@@ -628,8 +597,7 @@ mod tests {
             "Breaking Bad Behind the Scenes",
             "Breaking Bad",
             30,
-            1080,
-            1920
+            res(1080, 1920)
         ));
     }
 

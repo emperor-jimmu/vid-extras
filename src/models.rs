@@ -97,10 +97,41 @@ pub struct ConversionResult {
     pub category: ContentCategory,
     /// Optional season number for series extras
     pub season_number: Option<u8>,
+    /// URL of the Candidate this conversion came from
+    pub source_url: String,
     /// Whether conversion succeeded
     pub success: bool,
     /// Error message if conversion failed
     pub error: Option<String>,
+}
+
+/// Where a batch of extras belongs in the library.
+///
+/// Season 0 is not a season: TheTVDB specials are extras for the whole series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtrasScope {
+    /// The library item itself: a movie folder, or a series root.
+    Item,
+    /// A real season (>= 1) of a series.
+    Season(u8),
+    /// Series-wide specials, placed in the configured specials folder.
+    Specials,
+}
+
+/// Metadata placement needs to name one Special.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecialNaming {
+    /// Episode number within Season 0
+    pub episode_number: u8,
+    /// Episode title
+    pub title: String,
+}
+
+/// One discovered Candidate, paired with its Special metadata when the scope is Specials.
+#[derive(Debug, Clone)]
+pub struct ExtrasEntry {
+    pub candidate: VideoSource,
+    pub special: Option<SpecialNaming>,
 }
 
 impl fmt::Display for ConversionResult {
@@ -359,29 +390,6 @@ impl fmt::Display for SeriesEntry {
     }
 }
 
-/// Represents a Season 0 special episode
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SpecialEpisode {
-    /// Episode number within Season 0
-    pub episode_number: u8,
-    /// Episode title
-    pub title: String,
-    /// Optional air date
-    pub air_date: Option<String>,
-    /// Optional video URL
-    pub url: Option<String>,
-    /// Local path after download (optional)
-    pub local_path: Option<PathBuf>,
-    /// Optional TheTVDB episode ID
-    pub tvdb_id: Option<u64>,
-}
-
-impl fmt::Display for SpecialEpisode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "S00E{:02} - {}", self.episode_number, self.title)
-    }
-}
-
 /// Hardware acceleration type for video conversion
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareAccel {
@@ -440,19 +448,6 @@ mod tests {
             seasons: vec![1, 2, 3, 4, 5],
         };
         assert_eq!(entry.to_string(), "Breaking Bad");
-    }
-
-    #[test]
-    fn test_special_episode_display() {
-        let episode = SpecialEpisode {
-            episode_number: 5,
-            title: "Holiday Special".to_string(),
-            air_date: Some("2010-12-25".to_string()),
-            url: None,
-            local_path: None,
-            tvdb_id: Some(123456),
-        };
-        assert_eq!(episode.to_string(), "S00E05 - Holiday Special");
     }
 
     #[test]

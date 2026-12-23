@@ -219,7 +219,7 @@ impl Discovery {
             youtube_series,
             dailymotion: DailymotionDiscoverer::new(),
             vimeo: VimeoDiscoverer::new(config.vimeo_access_token),
-            bilibili: BilibiliDiscoverer::new(),
+            bilibili: BilibiliDiscoverer::new(config.cookies_from_browser),
             kinocheck: KinoCheckDiscoverer::new(config.kinocheck_request_count),
             #[cfg(test)]
             stubs: Vec::new(),

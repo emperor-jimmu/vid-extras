@@ -147,17 +147,6 @@ pub enum SeriesDiscoveryError {
     Network(#[from] reqwest::Error),
 }
 
-/// Series organizer errors
-#[derive(Debug, Error)]
-pub enum SeriesOrganizerError {
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("Invalid season number: {0}")]
-    InvalidSeason(u8),
-    #[error("File not found: {0}")]
-    FileNotFound(std::path::PathBuf),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,37 +195,10 @@ mod tests {
     }
 
     #[test]
-    fn test_series_organizer_error_io() {
-        let io_error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
-        let error = SeriesOrganizerError::Io(io_error);
-        assert!(error.to_string().contains("IO error"));
-    }
-
-    #[test]
-    fn test_series_organizer_error_invalid_season() {
-        let error = SeriesOrganizerError::InvalidSeason(100);
-        assert_eq!(error.to_string(), "Invalid season number: 100");
-    }
-
-    #[test]
-    fn test_series_organizer_error_file_not_found() {
-        let path = std::path::PathBuf::from("/path/to/file.mp4");
-        let error = SeriesOrganizerError::FileNotFound(path);
-        assert!(error.to_string().contains("File not found"));
-    }
-
-    #[test]
     fn test_error_propagation_io_to_series_scan() {
         let io_error = std::io::Error::other("disk error");
         let series_error: SeriesScanError = io_error.into();
         assert!(series_error.to_string().contains("IO error"));
-    }
-
-    #[test]
-    fn test_error_propagation_io_to_series_organizer() {
-        let io_error = std::io::Error::other("disk error");
-        let organizer_error: SeriesOrganizerError = io_error.into();
-        assert!(organizer_error.to_string().contains("IO error"));
     }
 
     #[test]
@@ -251,13 +213,6 @@ mod tests {
         let error = SeriesDiscoveryError::TmdbApi("test error".to_string());
         let display_string = format!("{}", error);
         assert_eq!(display_string, "TMDB API error: test error");
-    }
-
-    #[test]
-    fn test_error_display_trait_series_organizer() {
-        let error = SeriesOrganizerError::InvalidSeason(50);
-        let display_string = format!("{}", error);
-        assert_eq!(display_string, "Invalid season number: 50");
     }
 
     #[test]
@@ -277,23 +232,6 @@ mod tests {
         // Both errors should be loggable and handleable
         let _ = format!("TMDB failed: {}", tmdb_error);
         let _ = format!("YouTube failed: {}", youtube_error);
-    }
-
-    #[test]
-    fn test_partial_success_scenario() {
-        // Simulate partial success: some operations succeed, some fail
-        let results = [
-            Ok::<(), SeriesOrganizerError>(()),
-            Err(SeriesOrganizerError::InvalidSeason(100)),
-            Ok::<(), SeriesOrganizerError>(()),
-        ];
-
-        // Count successes and failures
-        let successes = results.iter().filter(|r| r.is_ok()).count();
-        let failures = results.iter().filter(|r| r.is_err()).count();
-
-        assert_eq!(successes, 2);
-        assert_eq!(failures, 1);
     }
 
     #[test]
@@ -321,13 +259,5 @@ mod tests {
         let debug_string = format!("{:?}", error);
         assert!(debug_string.contains("TmdbApi"));
         assert!(debug_string.contains("timeout"));
-    }
-
-    #[test]
-    fn test_series_organizer_error_debug_format() {
-        let path = std::path::PathBuf::from("/test/path");
-        let error = SeriesOrganizerError::FileNotFound(path);
-        let debug_string = format!("{:?}", error);
-        assert!(debug_string.contains("FileNotFound"));
     }
 }

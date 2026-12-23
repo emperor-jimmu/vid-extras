@@ -4,7 +4,9 @@
 //! metadata into one selected video per special, rather than querying sources
 //! for candidates.
 
-use crate::models::{ContentCategory, SeriesEntry, SourceType, VideoSource};
+use crate::models::{
+    ContentCategory, ExtrasEntry, SeriesEntry, SourceType, SpecialNaming, VideoSource,
+};
 use log::{debug, info, warn};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,13 +16,14 @@ use super::monitor_policy::MonitorPolicy;
 use super::series_tmdb::TmdbSeriesDiscoverer;
 use super::special_validator::SpecialValidator;
 use super::tvdb::{TvdbClient, TvdbEpisodeExtended};
+use super::ytdlp::YtDlpSearch;
 
 /// Discovers Season 0 specials for a series and selects one video per episode.
 pub struct SpecialDiscovery {
     tmdb: TmdbSeriesDiscoverer,
     tvdb_client: Option<Arc<TvdbClient>>,
     id_bridge: Option<Arc<IdBridge>>,
-    cookies_from_browser: Option<String>,
+    search: YtDlpSearch,
 }
 
 impl SpecialDiscovery {
@@ -48,21 +51,18 @@ impl SpecialDiscovery {
             tmdb: TmdbSeriesDiscoverer::new(tmdb_api_key),
             tvdb_client,
             id_bridge,
-            cookies_from_browser,
+            search: YtDlpSearch::new(cookies_from_browser),
         }
     }
 
     /// Select the best video for each monitored Season 0 episode.
     ///
-    /// Returns the selected candidates and the episode metadata they pair with,
-    /// in the same order, so organization can name the files.
-    pub async fn select(
-        &self,
-        series: &SeriesEntry,
-    ) -> (Vec<VideoSource>, Vec<TvdbEpisodeExtended>) {
+    /// Returns each selected Candidate paired with the Special metadata it
+    /// belongs to, so placement never has to re-pair them by index.
+    pub async fn select(&self, series: &SeriesEntry) -> Vec<ExtrasEntry> {
         let episodes = self.monitored_episodes(series).await;
         if episodes.is_empty() {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
 
         info!(
@@ -70,36 +70,36 @@ impl SpecialDiscovery {
             episodes.len(),
             series
         );
-        let selections = SpecialValidator::select_best_candidates(
-            &series.title,
-            &episodes,
-            self.cookies_from_browser.as_deref(),
-        )
-        .await;
+        let selections =
+            SpecialValidator::select_best_candidates(&series.title, &episodes, &self.search).await;
 
-        let mut candidates = Vec::new();
-        let mut matched_episodes = Vec::new();
+        let mut entries = Vec::new();
 
         for (selection, episode) in selections.into_iter().zip(episodes) {
             if let Some(selected) = selection {
-                candidates.push(VideoSource {
-                    url: selected.url,
-                    source_type: SourceType::TheTVDB,
-                    category: ContentCategory::Featurette,
-                    title: format!("S00E{:02} - {}", episode.number, episode.name),
-                    season_number: Some(0),
-                    duration_secs: None,
+                entries.push(ExtrasEntry {
+                    candidate: VideoSource {
+                        url: selected.url,
+                        source_type: SourceType::TheTVDB,
+                        category: ContentCategory::Featurette,
+                        title: format!("S00E{:02} - {}", episode.number, episode.name),
+                        season_number: Some(0),
+                        duration_secs: None,
+                    },
+                    special: Some(SpecialNaming {
+                        episode_number: episode.number,
+                        title: episode.name,
+                    }),
                 });
-                matched_episodes.push(episode);
             }
         }
 
         info!(
             "Found {} valid Season 0 specials for {}",
-            candidates.len(),
+            entries.len(),
             series
         );
-        (candidates, matched_episodes)
+        entries
     }
 
     /// Fetch, enrich, and filter the monitored Season 0 episodes.
@@ -245,6 +245,6 @@ mod tests {
         );
         assert!(discovery.tvdb_client.is_some());
         assert!(discovery.id_bridge.is_some());
-        assert_eq!(discovery.cookies_from_browser.as_deref(), Some("chrome"));
+        assert_eq!(discovery.search.cookies(), Some("chrome"));
     }
 }

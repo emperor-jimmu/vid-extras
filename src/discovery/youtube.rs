@@ -5,14 +5,13 @@ use crate::models::{ContentCategory, SourceType, VideoSource};
 use log::{debug, error, info};
 
 use super::orchestrator::{CandidateSource, DiscoveryQuery};
-use super::retry_with_backoff;
 use super::title_matching;
+use super::ytdlp::{DEFAULT_SEARCH_LIMIT, Platform, Resolution, YtDlpSearch};
 
 /// YouTube content discoverer
 #[derive(Clone)]
 pub struct YoutubeDiscoverer {
-    /// Browser to source cookies from for bot-detection bypass (e.g. "chrome", "firefox")
-    cookies_from_browser: Option<String>,
+    search: YtDlpSearch,
 }
 
 impl Default for YoutubeDiscoverer {
@@ -25,14 +24,14 @@ impl YoutubeDiscoverer {
     /// Create a new YouTube discoverer without cookie authentication
     pub fn new() -> Self {
         Self {
-            cookies_from_browser: None,
+            search: YtDlpSearch::new(None),
         }
     }
 
     /// Create a new YouTube discoverer with browser cookie authentication
     pub fn with_cookies(browser: String) -> Self {
         Self {
-            cookies_from_browser: Some(browser),
+            search: YtDlpSearch::new(Some(browser)),
         }
     }
 
@@ -60,15 +59,14 @@ impl YoutubeDiscoverer {
     }
 
     /// Check if video is a YouTube Short (duration < 60s and vertical aspect ratio)
-    fn is_youtube_short(duration_secs: u32, width: u32, height: u32) -> bool {
+    fn is_youtube_short(duration_secs: u32, resolution: Option<Resolution>) -> bool {
         // YouTube Shorts are typically < 60 seconds and have vertical aspect ratio (9:16 or similar)
         if duration_secs >= 60 {
             return false;
         }
 
-        // Check for vertical aspect ratio (height > width)
-        // Allow some tolerance for aspect ratio detection
-        height > width
+        // Check for vertical aspect ratio (height > width); unknown resolution is not short
+        resolution.is_some_and(|r| r.height > r.width)
     }
 
     /// Filter a video based on all criteria
@@ -76,8 +74,7 @@ impl YoutubeDiscoverer {
         video_title: &str,
         movie_title: &str,
         duration_secs: u32,
-        width: u32,
-        height: u32,
+        resolution: Option<Resolution>,
         expected_year: u16,
     ) -> bool {
         // Check if movie title is in video title (with normalization)
@@ -122,7 +119,7 @@ impl YoutubeDiscoverer {
         }
 
         // Check if it's a YouTube Short
-        if Self::is_youtube_short(duration_secs, width, height) {
+        if Self::is_youtube_short(duration_secs, resolution) {
             debug!("Excluding '{}' - detected as YouTube Short", video_title);
             return false;
         }
@@ -131,7 +128,7 @@ impl YoutubeDiscoverer {
         true
     }
 
-    /// Search YouTube using yt-dlp for a specific query
+    /// Search YouTube for a specific query
     async fn search_youtube(
         &self,
         query: &str,
@@ -139,88 +136,41 @@ impl YoutubeDiscoverer {
         category: ContentCategory,
         expected_year: u16,
     ) -> Result<Vec<VideoSource>, DiscoveryError> {
-        // Use yt-dlp with ytsearch5 to get top 10 results
-        let search_query = format!("ytsearch5:{}", query);
-
         debug!("Searching YouTube with query: {}", query);
 
-        // Wrap yt-dlp execution in retry logic
-        let output = retry_with_backoff(3, 1000, || async {
-            let mut cmd = tokio::process::Command::new("yt-dlp");
-            cmd.arg("--dump-json")
-                .arg("--no-playlist")
-                .arg("--skip-download")
-                .arg("--remote-components")
-                .arg("ejs:github")
-                .arg(&search_query);
-
-            if let Some(browser) = &self.cookies_from_browser {
-                cmd.arg("--cookies-from-browser").arg(browser);
-            }
-
-            cmd.output().await.map_err(|e| {
-                error!("Failed to execute yt-dlp: {}", e);
-                DiscoveryError::YtDlpError(format!("Failed to execute yt-dlp: {}", e))
-            })
-        })
-        .await?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            error!("yt-dlp search failed: {}", stderr);
-            return Err(DiscoveryError::YtDlpError(format!(
-                "yt-dlp search failed: {}",
-                stderr
-            )));
-        }
-
-        // Parse JSON output (yt-dlp outputs one JSON object per line)
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let hits = self
+            .search
+            .search(Platform::YouTube, query, DEFAULT_SEARCH_LIMIT)
+            .await?;
         let mut sources = Vec::new();
 
-        for line in stdout.lines() {
-            if line.trim().is_empty() {
+        for hit in hits {
+            let Some(duration) = hit.duration_secs else {
+                debug!("Skipping '{}' - missing duration", hit.title);
                 continue;
-            }
+            };
 
-            match serde_json::from_str::<serde_json::Value>(line) {
-                Ok(json) => {
-                    // Extract video metadata
-                    let title = json["title"].as_str().unwrap_or("Unknown").to_string();
-                    let url = json["webpage_url"].as_str().unwrap_or("").to_string();
-                    let duration = json["duration"].as_u64().unwrap_or(0) as u32;
-                    let width = json["width"].as_u64().unwrap_or(1920) as u32;
-                    let height = json["height"].as_u64().unwrap_or(1080) as u32;
+            if Self::should_include_video(
+                &hit.title,
+                movie_title,
+                duration,
+                hit.resolution,
+                expected_year,
+            ) {
+                // Infer category from the video's actual title rather than
+                // blindly trusting the search query category.
+                let resolved_category =
+                    title_matching::infer_category_from_title(&hit.title).unwrap_or(category);
 
-                    // Apply filtering
-                    if Self::should_include_video(
-                        &title,
-                        movie_title,
-                        duration,
-                        width,
-                        height,
-                        expected_year,
-                    ) {
-                        // Infer category from the video's actual title rather than
-                        // blindly trusting the search query category.
-                        let resolved_category =
-                            title_matching::infer_category_from_title(&title).unwrap_or(category);
-
-                        sources.push(VideoSource {
-                            url,
-                            source_type: SourceType::YouTube,
-                            category: resolved_category,
-                            title,
-                            season_number: None,
-                            duration_secs: Some(duration),
-                        });
-                        debug!("Added YouTube video: {}", sources.last().unwrap().title);
-                    }
-                }
-                Err(e) => {
-                    error!("Failed to parse yt-dlp JSON output: {}", e);
-                    continue;
-                }
+                sources.push(VideoSource {
+                    url: hit.url,
+                    source_type: SourceType::YouTube,
+                    category: resolved_category,
+                    title: hit.title,
+                    season_number: None,
+                    duration_secs: Some(duration),
+                });
+                debug!("Added YouTube video: {}", sources.last().unwrap().title);
             }
         }
 

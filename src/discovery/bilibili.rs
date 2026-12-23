@@ -4,19 +4,23 @@
 use crate::error::DiscoveryError;
 use crate::models::{ContentCategory, SourceType, VideoSource};
 use log::{debug, info};
-use std::process::Command;
 
 use super::orchestrator::{CandidateSource, DiscoveryQuery};
 use super::title_matching;
+use super::ytdlp::{DEFAULT_SEARCH_LIMIT, Platform, YtDlpSearch};
 
 /// Bilibili content discoverer
 /// Uses yt-dlp to search Bilibili (Chinese: 哔哩哔哩, aka "B站")
 #[derive(Clone)]
-pub struct BilibiliDiscoverer {}
+pub struct BilibiliDiscoverer {
+    search: YtDlpSearch,
+}
 
 impl BilibiliDiscoverer {
-    pub fn new() -> Self {
-        Self {}
+    pub fn new(cookies_from_browser: Option<String>) -> Self {
+        Self {
+            search: YtDlpSearch::new(cookies_from_browser),
+        }
     }
 
     fn build_search_queries(title: &str, year: u16) -> Vec<(String, ContentCategory)> {
@@ -47,51 +51,11 @@ impl BilibiliDiscoverer {
             ),
         ]
     }
-
-    fn run_search(query: &str) -> Result<String, DiscoveryError> {
-        let output = Command::new("yt-dlp")
-            .args([
-                "--dump-json",
-                "--flat-playlist",
-                "--no-download",
-                &format!("bilisearch5:{}", query),
-            ])
-            .output()
-            .map_err(|e| {
-                debug!("Bilibili search command failed: {}", e);
-                DiscoveryError::YtDlpError(format!("yt-dlp failed: {}", e))
-            })?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            debug!("Bilibili search stderr: {}", stderr);
-        }
-
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    }
-
-    fn parse_json_lines(json_output: &str) -> Vec<(String, u32, String)> {
-        let mut results = Vec::new();
-
-        for line in json_output.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(video) = serde_json::from_str::<serde_json::Value>(line) {
-                let title = video["title"].as_str().unwrap_or("").to_string();
-                let duration = video["duration"].as_u64().unwrap_or(0) as u32;
-                let url = video["url"].as_str().unwrap_or("").to_string();
-                results.push((title, duration, url));
-            }
-        }
-
-        results
-    }
 }
 
 impl Default for BilibiliDiscoverer {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
@@ -106,22 +70,28 @@ impl CandidateSource for BilibiliDiscoverer {
         let mut all_sources = Vec::new();
 
         for (query, _category) in &queries {
-            match Self::run_search(query) {
-                Ok(json_output) => {
-                    let videos = Self::parse_json_lines(&json_output);
-                    for (title, duration, url) in videos {
+            match self
+                .search
+                .search(Platform::Bilibili, query, DEFAULT_SEARCH_LIMIT)
+                .await
+            {
+                Ok(hits) => {
+                    for hit in hits {
+                        let Some(duration) = hit.duration_secs else {
+                            continue;
+                        };
                         // Duration filter: 30s–40min (exclude full films and shorts)
                         if !(30..=2400).contains(&duration) {
                             continue;
                         }
 
-                        let category = title_matching::infer_category_from_title(&title)
+                        let category = title_matching::infer_category_from_title(&hit.title)
                             .unwrap_or(ContentCategory::Extras);
 
-                        if url.contains("bilibili.com") {
+                        if hit.url.contains("bilibili.com") {
                             all_sources.push(VideoSource {
-                                url: url.clone(),
-                                title,
+                                url: hit.url,
+                                title: hit.title,
                                 category,
                                 source_type: SourceType::Bilibili,
                                 season_number: None,
@@ -157,26 +127,5 @@ mod tests {
                 .iter()
                 .all(|(q, _)| q.contains("Inception") && q.contains("2010"))
         );
-    }
-
-    #[test]
-    fn test_parse_json_lines_empty() {
-        let result = BilibiliDiscoverer::parse_json_lines("");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_parse_json_lines_invalid() {
-        let result = BilibiliDiscoverer::parse_json_lines("not json\nmore text");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn test_parse_json_lines_valid() {
-        let json = r#"{"title":"Test Video","duration":300,"url":"https://www.bilibili.com/video/test123"}"#;
-        let result = BilibiliDiscoverer::parse_json_lines(json);
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, "Test Video");
-        assert_eq!(result[0].1, 300);
     }
 }

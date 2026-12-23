@@ -6,17 +6,16 @@
 //! property of this module, not of its callers.
 
 use crate::converter::Converter;
-use crate::discovery::{
-    Discovery, DiscoveryQuery, SourceResult, SpecialDiscovery, TvdbEpisodeExtended,
-};
+use crate::discovery::{Discovery, DiscoveryQuery, SourceResult, SpecialDiscovery};
 use crate::done_marker::DoneMarker;
 use crate::downloader::Downloader;
 use crate::models::{
-    ConversionResult, DownloadResult, MovieEntry, SeriesEntry, Source, SpecialEpisode, VideoSource,
+    ConversionResult, DownloadResult, ExtrasEntry, ExtrasScope, MovieEntry, SeriesEntry, Source,
+    VideoSource,
 };
-use crate::organizer::{Organizer, SeriesOrganizer};
+use crate::organizer::Organizer;
 use crate::progress::{ItemInfo, Outcome, Phase, Progress, WorkerId};
-use log::{debug, error, info, warn};
+use log::{error, info, warn};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -72,26 +71,11 @@ impl LibraryItem {
     }
 }
 
-/// Where a batch of extras belongs in the library.
-///
-/// Season 0 is not a season: TheTVDB specials are extras for the whole series.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExtrasScope {
-    /// The library item itself: a movie folder, or a series root.
-    Item,
-    /// A real season (>= 1) of a series.
-    Season(u8),
-    /// Series-wide specials, placed in the configured specials folder.
-    Specials,
-}
-
-/// Candidates discovered for one scope, plus what placement needs to know.
+/// Candidates discovered for one scope, paired with special metadata where relevant.
 #[derive(Debug, Clone)]
 pub struct ExtrasBatch {
     pub scope: ExtrasScope,
-    pub candidates: Vec<VideoSource>,
-    /// TheTVDB metadata aligned with `candidates` for the specials scope.
-    pub episodes: Vec<TvdbEpisodeExtended>,
+    pub entries: Vec<ExtrasEntry>,
 }
 
 /// What discovery produces for one library item.
@@ -246,7 +230,7 @@ impl Pipeline {
         info!("Processing: {}", item.label());
 
         let discovered = self.phases.discover(&item).await;
-        let candidate_count: usize = discovered.batches.iter().map(|b| b.candidates.len()).sum();
+        let candidate_count: usize = discovered.batches.iter().map(|b| b.entries.len()).sum();
         self.progress
             .discovery_finished(worker, &info, candidate_count);
 
@@ -286,14 +270,16 @@ impl Pipeline {
         let mut failure = None;
 
         for batch in &discovered.batches {
-            if batch.candidates.is_empty() {
+            if batch.entries.is_empty() {
                 continue;
             }
 
-            let batch_downloads = self
-                .phases
-                .download(&item_id, batch.candidates.clone())
-                .await;
+            let candidates = batch
+                .entries
+                .iter()
+                .map(|entry| entry.candidate.clone())
+                .collect();
+            let batch_downloads = self.phases.download(&item_id, candidates).await;
             let successful_downloads = batch_downloads.iter().filter(|d| d.success).count();
             downloads += successful_downloads;
             self.progress.phase_finished(
@@ -420,38 +406,40 @@ impl ProductionPhases {
         }
         let report = self.discovery.discover(&queries).await;
 
-        let mut item_candidates = Vec::new();
-        let mut by_season: BTreeMap<u8, Vec<VideoSource>> = BTreeMap::new();
+        let mut item_entries = Vec::new();
+        let mut by_season: BTreeMap<u8, Vec<ExtrasEntry>> = BTreeMap::new();
         for candidate in report.candidates {
-            match candidate.season_number {
-                Some(season) if season > 0 => by_season.entry(season).or_default().push(candidate),
-                _ => item_candidates.push(candidate),
+            let season = candidate.season_number;
+            let entry = ExtrasEntry {
+                candidate,
+                special: None,
+            };
+            match season {
+                Some(season) if season > 0 => by_season.entry(season).or_default().push(entry),
+                _ => item_entries.push(entry),
             }
         }
 
         let mut batches = Vec::new();
-        if !item_candidates.is_empty() {
+        if !item_entries.is_empty() {
             batches.push(ExtrasBatch {
                 scope: ExtrasScope::Item,
-                candidates: item_candidates,
-                episodes: Vec::new(),
+                entries: item_entries,
             });
         }
-        for (season, candidates) in by_season {
+        for (season, entries) in by_season {
             batches.push(ExtrasBatch {
                 scope: ExtrasScope::Season(season),
-                candidates,
-                episodes: Vec::new(),
+                entries,
             });
         }
 
         if self.config.specials {
-            let (candidates, episodes) = self.special_discovery.select(series).await;
-            if !candidates.is_empty() {
+            let entries = self.special_discovery.select(series).await;
+            if !entries.is_empty() {
                 batches.push(ExtrasBatch {
                     scope: ExtrasScope::Specials,
-                    candidates,
-                    episodes,
+                    entries,
                 });
             }
         }
@@ -474,8 +462,14 @@ impl Phases for ProductionPhases {
                     Discovered {
                         batches: vec![ExtrasBatch {
                             scope: ExtrasScope::Item,
-                            candidates: report.candidates,
-                            episodes: Vec::new(),
+                            entries: report
+                                .candidates
+                                .into_iter()
+                                .map(|candidate| ExtrasEntry {
+                                    candidate,
+                                    special: None,
+                                })
+                                .collect(),
                         }],
                         source_results: report.source_results,
                         duplicates_removed: report.duplicates_removed,
@@ -514,53 +508,19 @@ impl Phases for ProductionPhases {
         conversions: Vec<ConversionResult>,
     ) -> BoxFuture<'a, Result<usize, String>> {
         Box::pin(async move {
-            match (item, batch.scope) {
-                (LibraryItem::Movie(movie), _) => Organizer::new(movie.path.clone())
-                    .organize(conversions)
-                    .await
-                    .map_err(|e| e.to_string()),
-                (LibraryItem::Series(series), ExtrasScope::Item) => {
-                    SeriesOrganizer::new(series.path.clone(), series.seasons.clone())
-                        .organize_extras(conversions, None)
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-                (LibraryItem::Series(series), ExtrasScope::Season(season)) => {
-                    SeriesOrganizer::new(series.path.clone(), series.seasons.clone())
-                        .organize_extras(conversions, Some(season))
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-                (LibraryItem::Series(series), ExtrasScope::Specials) => {
-                    let mut special_episodes = Vec::new();
-                    for (idx, conversion) in conversions.iter().enumerate() {
-                        if conversion.success
-                            && let Some(episode) = batch.episodes.get(idx)
-                        {
-                            special_episodes.push(SpecialEpisode {
-                                episode_number: episode.number,
-                                title: episode.name.clone(),
-                                air_date: episode.aired.clone(),
-                                url: batch.candidates.get(idx).map(|c| c.url.clone()),
-                                local_path: Some(conversion.output_path.clone()),
-                                tvdb_id: Some(episode.id),
-                            });
-                        }
-                    }
-                    if special_episodes.is_empty() {
-                        debug!("No specials to place for {}", series);
-                        return Ok(0);
-                    }
-                    SeriesOrganizer::new(series.path.clone(), series.seasons.clone())
-                        .organize_specials(
-                            &series.title,
-                            special_episodes,
-                            &self.config.specials_folder,
-                        )
-                        .await
-                        .map_err(|e| e.to_string())
-                }
-            }
+            let organizer = match item {
+                LibraryItem::Movie(movie) => Organizer::for_movie(movie),
+                LibraryItem::Series(series) => Organizer::for_series(series),
+            };
+            organizer
+                .place(
+                    batch.scope,
+                    &batch.entries,
+                    conversions,
+                    &self.config.specials_folder,
+                )
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 }
@@ -689,8 +649,13 @@ mod tests {
     fn batch(candidates: Vec<VideoSource>) -> ExtrasBatch {
         ExtrasBatch {
             scope: ExtrasScope::Item,
-            candidates,
-            episodes: Vec::new(),
+            entries: candidates
+                .into_iter()
+                .map(|candidate| crate::models::ExtrasEntry {
+                    candidate,
+                    special: None,
+                })
+                .collect(),
         }
     }
 
@@ -710,6 +675,7 @@ mod tests {
             output_path: dir.join("out.mp4"),
             category: ContentCategory::Trailer,
             season_number: None,
+            source_url: "https://example.com/One".to_string(),
             success: true,
             error: None,
         }
@@ -813,8 +779,10 @@ mod tests {
             batch(vec![candidate("Series")]),
             ExtrasBatch {
                 scope: ExtrasScope::Season(2),
-                candidates: vec![candidate("Season")],
-                episodes: Vec::new(),
+                entries: vec![crate::models::ExtrasEntry {
+                    candidate: candidate("Season"),
+                    special: None,
+                }],
             },
         ];
         fake.downloads = vec![download(dir.path())];

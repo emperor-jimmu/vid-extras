@@ -6,43 +6,14 @@
 use crate::discovery::fuzzy_matching::FuzzyMatcher;
 use crate::discovery::special_searcher::SpecialSearcher;
 use crate::discovery::tvdb::TvdbEpisodeExtended;
+use crate::discovery::ytdlp::{DEFAULT_SEARCH_LIMIT, Platform, SearchHit, YtDlpSearch};
 use log::{debug, info, warn};
-use serde::Deserialize;
-use tokio::process::Command;
 
 /// Minimum duration in seconds for a movie-flagged special (10 minutes)
 const MOVIE_MIN_DURATION_SECS: u32 = 600;
 
 /// Minimum title similarity score (0-100) to consider a candidate
 const MIN_TITLE_SIMILARITY: u8 = 60;
-
-/// Metadata for a single YouTube search candidate
-#[derive(Debug, Clone, Deserialize)]
-pub struct VideoCandidate {
-    /// YouTube video URL (primary field from yt-dlp)
-    #[serde(default)]
-    pub url: String,
-    /// Fallback URL field from yt-dlp
-    #[serde(default)]
-    pub webpage_url: String,
-    /// Video title
-    #[serde(default)]
-    pub title: String,
-    /// Duration in seconds
-    #[serde(default)]
-    pub duration: f64,
-}
-
-impl VideoCandidate {
-    /// Get the effective URL, preferring `url` over `webpage_url`
-    pub fn get_url(&self) -> String {
-        if !self.url.is_empty() {
-            self.url.clone()
-        } else {
-            self.webpage_url.clone()
-        }
-    }
-}
 
 /// Result of selecting the best candidate for a special episode
 #[derive(Debug, Clone)]
@@ -66,10 +37,10 @@ impl SpecialValidator {
     /// 2. Tries each query variant (standard, fallback, movie, anime) until a match is found
     /// 3. Scores candidates by title similarity and duration requirements
     /// 4. Returns the single best URL per episode (or None if no match)
-    pub async fn select_best_candidates(
+    pub(crate) async fn select_best_candidates(
         series_title: &str,
         episodes: &[TvdbEpisodeExtended],
-        cookies_from_browser: Option<&str>,
+        search: &YtDlpSearch,
     ) -> Vec<Option<SelectedSpecial>> {
         let mut results = Vec::with_capacity(episodes.len());
 
@@ -78,7 +49,7 @@ impl SpecialValidator {
             let mut best: Option<SelectedSpecial> = None;
 
             for query in &queries {
-                let candidates = Self::fetch_candidates(query, cookies_from_browser).await;
+                let candidates = Self::fetch_candidates(query, search).await;
                 if candidates.is_empty() {
                     debug!("No candidates for query: {}", query);
                     continue;
@@ -119,68 +90,21 @@ impl SpecialValidator {
         results
     }
 
-    /// Run `yt-dlp --dump-json` to fetch metadata for up to 5 search results
-    async fn fetch_candidates(
-        query: &str,
-        cookies_from_browser: Option<&str>,
-    ) -> Vec<VideoCandidate> {
-        let search_url = format!("ytsearch5:{}", query);
-
-        let mut cmd = Command::new("yt-dlp");
-        cmd.arg("--dump-json")
-            .arg("--flat-playlist")
-            .arg("--no-download")
-            .arg("--no-warnings")
-            .arg("--quiet")
-            .arg("--remote-components")
-            .arg("ejs:github")
-            .arg(&search_url);
-
-        // Pass browser cookies when configured to bypass bot-detection
-        if let Some(browser) = cookies_from_browser {
-            cmd.arg("--cookies-from-browser").arg(browser);
-        }
-
-        let output = cmd.output().await;
-
-        let output = match output {
-            Ok(o) if o.status.success() => o,
-            Ok(o) => {
-                debug!(
-                    "yt-dlp search failed for '{}': {}",
-                    query,
-                    String::from_utf8_lossy(&o.stderr)
-                );
-                return Vec::new();
+    /// Fetch search hits for a query; a search failure yields no candidates.
+    async fn fetch_candidates(query: &str, search: &YtDlpSearch) -> Vec<SearchHit> {
+        match search
+            .search(Platform::YouTube, query, DEFAULT_SEARCH_LIMIT)
+            .await
+        {
+            Ok(hits) => {
+                debug!("Fetched {} candidates for query '{}'", hits.len(), query);
+                hits
             }
             Err(e) => {
-                warn!("Failed to execute yt-dlp for search '{}': {}", query, e);
-                return Vec::new();
-            }
-        };
-
-        // Each line of stdout is a separate JSON object
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut candidates = Vec::new();
-
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<VideoCandidate>(trimmed) {
-                Ok(c) if !c.get_url().is_empty() => candidates.push(c),
-                Ok(_) => debug!("Skipping candidate with empty URL"),
-                Err(e) => debug!("Failed to parse candidate JSON: {}", e),
+                debug!("yt-dlp search failed for '{}': {}", query, e);
+                Vec::new()
             }
         }
-
-        debug!(
-            "Fetched {} candidates for query '{}'",
-            candidates.len(),
-            query
-        );
-        candidates
     }
 
     /// Score and pick the best candidate for a given episode.
@@ -189,7 +113,7 @@ impl SpecialValidator {
     /// to the episode name, and tries all name variants (including English
     /// translations) to find the best match.
     fn pick_best(
-        candidates: &[VideoCandidate],
+        candidates: &[SearchHit],
         episode: &TvdbEpisodeExtended,
         series_title: &str,
     ) -> Option<SelectedSpecial> {
@@ -198,7 +122,7 @@ impl SpecialValidator {
         let normalized_series = FuzzyMatcher::normalize(series_title);
 
         for candidate in candidates {
-            let duration_secs = candidate.duration as u32;
+            let duration_secs = candidate.duration_secs.unwrap_or(0);
 
             // Hard reject: movies must be >= 10 minutes
             if episode.is_movie == Some(true) && duration_secs < MOVIE_MIN_DURATION_SECS {
@@ -250,7 +174,7 @@ impl SpecialValidator {
             }
 
             let selected = SelectedSpecial {
-                url: candidate.get_url(),
+                url: candidate.url.clone(),
                 video_title: candidate.title.clone(),
                 duration: duration_secs,
             };
@@ -288,12 +212,12 @@ mod tests {
         }
     }
 
-    fn candidate(title: &str, duration: f64, url: &str) -> VideoCandidate {
-        VideoCandidate {
+    fn candidate(title: &str, duration: f64, url: &str) -> SearchHit {
+        SearchHit {
             url: url.to_string(),
-            webpage_url: String::new(),
             title: title.to_string(),
-            duration,
+            duration_secs: Some(duration as u32),
+            resolution: None,
         }
     }
 
@@ -437,50 +361,5 @@ mod tests {
 
         let result = SpecialValidator::pick_best(&candidates, &ep, "Solo Leveling");
         assert!(result.is_some());
-    }
-
-    #[test]
-    fn test_deserialize_with_both_url_and_webpage_url() {
-        // Test that deserialization handles both url and webpage_url fields
-        let json = r#"{"url": "https://www.youtube.com/watch?v=abc123", "webpage_url": "https://www.youtube.com/watch?v=abc123", "title": "Test Video", "duration": 300.0}"#;
-        let candidate: VideoCandidate = serde_json::from_str(json).expect("should deserialize");
-        assert_eq!(
-            candidate.get_url(),
-            "https://www.youtube.com/watch?v=abc123"
-        );
-        assert_eq!(candidate.title, "Test Video");
-        assert_eq!(candidate.duration, 300.0);
-    }
-
-    #[test]
-    fn test_deserialize_prefers_url_over_webpage_url() {
-        // Test that url field is preferred when both are present
-        let json = r#"{"url": "https://www.youtube.com/watch?v=preferred", "webpage_url": "https://www.youtube.com/watch?v=fallback", "title": "Test", "duration": 100.0}"#;
-        let candidate: VideoCandidate = serde_json::from_str(json).expect("should deserialize");
-        assert_eq!(
-            candidate.get_url(),
-            "https://www.youtube.com/watch?v=preferred"
-        );
-    }
-
-    #[test]
-    fn test_deserialize_fallback_to_webpage_url() {
-        // Test that webpage_url is used when url is empty
-        let json = r#"{"url": "", "webpage_url": "https://www.youtube.com/watch?v=fallback", "title": "Test", "duration": 100.0}"#;
-        let candidate: VideoCandidate = serde_json::from_str(json).expect("should deserialize");
-        assert_eq!(
-            candidate.get_url(),
-            "https://www.youtube.com/watch?v=fallback"
-        );
-    }
-
-    #[test]
-    fn test_deserialize_missing_optional_fields() {
-        // Test that missing optional fields default to empty/zero
-        let json = r#"{"url": "https://www.youtube.com/watch?v=test"}"#;
-        let candidate: VideoCandidate = serde_json::from_str(json).expect("should deserialize");
-        assert_eq!(candidate.get_url(), "https://www.youtube.com/watch?v=test");
-        assert_eq!(candidate.title, "");
-        assert_eq!(candidate.duration, 0.0);
     }
 }

@@ -1,7 +1,10 @@
-// Organizer module - moves converted files to Jellyfin subdirectories and creates done markers
+// Placement module - moves converted extras into Jellyfin subdirectories and places specials
 
 use crate::error::OrganizerError;
-use crate::models::{ContentCategory, ConversionResult, SUBTITLE_EXTENSIONS, SpecialEpisode};
+use crate::models::{
+    ContentCategory, ConversionResult, ExtrasEntry, ExtrasScope, MovieEntry, SUBTITLE_EXTENSIONS,
+    SeriesEntry,
+};
 use log::{debug, info, warn};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -108,43 +111,163 @@ async fn move_sibling_subtitles(video_path: &Path, dest_dir: &Path) {
     }
 }
 
-/// Organizer handles file organization into Jellyfin-compatible directory structure
+/// What kind of library item placement targets.
+enum LibraryTarget {
+    Movie,
+    Series { title: String, seasons: Vec<u8> },
+}
+
+/// Organizer places converted extras into Jellyfin-compatible directories.
 pub struct Organizer {
-    /// Path to the movie folder
-    movie_path: PathBuf,
+    root: PathBuf,
+    target: LibraryTarget,
 }
 
 impl Organizer {
-    /// Create a new Organizer for a specific movie folder
-    pub fn new(movie_path: PathBuf) -> Self {
-        Self { movie_path }
+    /// Placement for a movie folder.
+    pub fn for_movie(movie: &MovieEntry) -> Self {
+        Self {
+            root: movie.path.clone(),
+            target: LibraryTarget::Movie,
+        }
     }
 
-    /// Organize converted files into appropriate subdirectories.
-    ///
-    /// Returns the number of files placed. Temp cleanup and the Done marker are the
-    /// pipeline's responsibility.
-    pub async fn organize(
+    /// Placement for a series root.
+    pub fn for_series(series: &SeriesEntry) -> Self {
+        Self {
+            root: series.path.clone(),
+            target: LibraryTarget::Series {
+                title: series.title.clone(),
+                seasons: series.seasons.clone(),
+            },
+        }
+    }
+
+    /// Place converted extras for one scope. Returns the number of files moved.
+    pub async fn place(
         &self,
+        scope: ExtrasScope,
+        entries: &[ExtrasEntry],
+        conversions: Vec<ConversionResult>,
+        specials_folder: &str,
+    ) -> Result<usize, OrganizerError> {
+        match scope {
+            ExtrasScope::Specials => {
+                self.place_specials(entries, conversions, specials_folder)
+                    .await
+            }
+            ExtrasScope::Item | ExtrasScope::Season(_) => {
+                self.place_extras(scope, conversions).await
+            }
+        }
+    }
+
+    async fn place_extras(
+        &self,
+        scope: ExtrasScope,
         conversions: Vec<ConversionResult>,
     ) -> Result<usize, OrganizerError> {
+        if let ExtrasScope::Season(season) = scope {
+            match &self.target {
+                LibraryTarget::Series { seasons, .. } => {
+                    if !seasons.contains(&season) {
+                        warn!(
+                            "Skipping organization for non-existent season {} at {:?}",
+                            season, self.root
+                        );
+                        return Ok(0);
+                    }
+                }
+                LibraryTarget::Movie => {
+                    warn!(
+                        "Skipping season {} placement for movie at {:?}",
+                        season, self.root
+                    );
+                    return Ok(0);
+                }
+            }
+        }
+
         info!(
-            "Organizing {} files for movie at {:?}",
+            "Organizing {} files for placement at {:?}, scope: {:?}",
             conversions.len(),
-            self.movie_path
+            self.root,
+            scope
         );
 
-        // Group conversions by category
-        let mut files_by_category: std::collections::HashMap<ContentCategory, Vec<PathBuf>> =
-            std::collections::HashMap::new();
+        let mut files_by_category: HashMap<ContentCategory, Vec<PathBuf>> = HashMap::new();
+        for conversion in conversions {
+            if !conversion.success {
+                warn!("Skipping failed conversion: {:?}", conversion.input_path);
+                continue;
+            }
+            if !conversion.output_path.exists() {
+                warn!(
+                    "Skipping conversion with missing output file: {:?}",
+                    conversion.output_path
+                );
+                continue;
+            }
+            files_by_category
+                .entry(conversion.category)
+                .or_default()
+                .push(conversion.output_path);
+        }
+
+        let mut category_counters: HashMap<ContentCategory, usize> = HashMap::new();
+        let mut placed = 0;
+        for (category, files) in files_by_category {
+            let subdir = self.ensure_subdirectory(category, scope).await?;
+
+            for file_path in files {
+                let counter = category_counters.entry(category).or_insert(0);
+                *counter += 1;
+                let dest_filename = normalize_filename(&file_path, category, *counter);
+                if dest_filename.is_empty() {
+                    warn!(
+                        "Skipping file with no valid filename component: {:?}",
+                        file_path
+                    );
+                    continue;
+                }
+                move_file(&file_path, &subdir, &dest_filename).await?;
+                move_sibling_subtitles(&file_path, &subdir).await;
+                placed += 1;
+            }
+        }
+
+        info!("Organization complete for {:?}", self.root);
+        Ok(placed)
+    }
+
+    async fn place_specials(
+        &self,
+        entries: &[ExtrasEntry],
+        conversions: Vec<ConversionResult>,
+        specials_folder: &str,
+    ) -> Result<usize, OrganizerError> {
+        let LibraryTarget::Series { title, .. } = &self.target else {
+            warn!("Skipping specials placement for movie at {:?}", self.root);
+            return Ok(0);
+        };
+        if !entries.iter().any(|entry| entry.special.is_some()) {
+            debug!("No specials to organize");
+            return Ok(0);
+        }
+
+        info!(
+            "Organizing specials for series at {:?} into folder '{}'",
+            self.root, specials_folder
+        );
+
+        let mut specials_dir: Option<PathBuf> = None;
+        let mut placed = 0;
 
         for conversion in conversions {
             if !conversion.success {
                 warn!("Skipping failed conversion: {:?}", conversion.input_path);
                 continue;
             }
-
-            // Verify the output file actually exists before trying to move it
             if !conversion.output_path.exists() {
                 warn!(
                     "Skipping conversion with missing output file: {:?}",
@@ -153,48 +276,69 @@ impl Organizer {
                 continue;
             }
 
-            // Use the category from the conversion result
-            files_by_category
-                .entry(conversion.category)
-                .or_default()
-                .push(conversion.output_path);
-        }
+            let special = entries
+                .iter()
+                .find(|entry| entry.candidate.url == conversion.source_url)
+                .and_then(|entry| entry.special.as_ref());
+            let Some(special) = special else {
+                warn!(
+                    "Skipping special conversion with no matching entry: {:?}",
+                    conversion.output_path
+                );
+                continue;
+            };
 
-        // Move files to their subdirectories
-        let mut category_counters: HashMap<ContentCategory, usize> = HashMap::new();
-        let mut placed = 0;
-        for (category, files) in files_by_category {
-            let subdir = self.ensure_subdirectory(category).await?;
-
-            for file_path in files {
-                let counter = category_counters.entry(category).or_insert(0);
-                *counter += 1;
-                let n = *counter;
-                let dest_filename = normalize_filename(&file_path, category, n);
-                if dest_filename.is_empty() {
-                    warn!(
-                        "Skipping file with no valid filename component: {:?}",
-                        file_path
-                    );
-                    continue;
+            let dir = match &specials_dir {
+                Some(dir) => dir.clone(),
+                None => {
+                    let dir = self.root.join(specials_folder);
+                    fs::create_dir_all(&dir).await.map_err(|e| {
+                        OrganizerError::SubdirectoryCreation(format!(
+                            "Failed to create {} folder: {}",
+                            specials_folder, e
+                        ))
+                    })?;
+                    specials_dir = Some(dir.clone());
+                    dir
                 }
-                self.move_file(&file_path, &subdir, &dest_filename).await?;
-                move_sibling_subtitles(&file_path, &subdir).await;
-                placed += 1;
+            };
+
+            // Sonarr-compatible naming: "{series_title} - S00E{episode_number:02} - {sanitized_title}.mkv"
+            let filename = format!(
+                "{} - S00E{:02} - {}.mkv",
+                sanitize_filename(title),
+                special.episode_number,
+                sanitize_filename(&special.title)
+            );
+            let target_path = dir.join(&filename);
+
+            if target_path.exists() {
+                info!(
+                    "Skipping special episode, target already exists: {:?}",
+                    target_path
+                );
+                continue;
             }
+
+            move_file(&conversion.output_path, &dir, &filename).await?;
+            move_sibling_subtitles(&conversion.output_path, &dir).await;
+            placed += 1;
         }
 
-        info!("Organization complete for {:?}", self.movie_path);
+        info!("Special episodes organization complete");
         Ok(placed)
     }
 
-    /// Ensure a subdirectory exists for the given content category
     async fn ensure_subdirectory(
         &self,
         category: ContentCategory,
+        scope: ExtrasScope,
     ) -> Result<PathBuf, OrganizerError> {
-        let subdir_name = category.subdirectory();
-        let subdir_path = self.movie_path.join(subdir_name);
+        let base = match scope {
+            ExtrasScope::Season(season) => self.resolve_season_folder(season),
+            _ => self.root.clone(),
+        };
+        let subdir_path = base.join(category.subdirectory());
 
         debug!("Ensuring subdirectory exists: {:?}", subdir_path);
 
@@ -211,278 +355,6 @@ impl Organizer {
         Ok(subdir_path)
     }
 
-    /// Move a file to the target subdirectory with the given destination filename
-    async fn move_file(
-        &self,
-        source: &Path,
-        dest_dir: &Path,
-        dest_filename: &str,
-    ) -> Result<(), OrganizerError> {
-        let dest_path = dest_dir.join(dest_filename);
-
-        debug!("Moving file: {:?} -> {:?}", source, dest_path);
-
-        // Try rename first (fast, atomic), but fall back to copy+delete for cross-drive moves
-        match fs::rename(source, &dest_path).await {
-            Ok(_) => {
-                info!("Moved file to: {:?}", dest_path);
-                Ok(())
-            }
-            Err(e) if e.raw_os_error() == Some(17) => {
-                // Error 17 on Windows: "The system cannot move the file to a different disk drive"
-                // Fall back to copy + delete
-                debug!(
-                    "Cross-drive move detected, using copy+delete: {:?} -> {:?}",
-                    source, dest_path
-                );
-
-                fs::copy(source, &dest_path).await.map_err(|e| {
-                    OrganizerError::FileMove(format!(
-                        "Failed to copy {:?} to {:?}: {}",
-                        source, dest_path, e
-                    ))
-                })?;
-
-                fs::remove_file(source).await.map_err(|e| {
-                    OrganizerError::FileMove(format!(
-                        "Failed to delete source file {:?} after copy: {}",
-                        source, e
-                    ))
-                })?;
-
-                info!("Copied and deleted file to: {:?}", dest_path);
-                Ok(())
-            }
-            Err(e) => Err(OrganizerError::FileMove(format!(
-                "Failed to move {:?} to {:?}: {}",
-                source, dest_path, e
-            ))),
-        }
-    }
-}
-
-/// SeriesOrganizer handles file organization for TV series into Jellyfin-compatible structure
-pub struct SeriesOrganizer {
-    /// Path to the series folder
-    series_path: PathBuf,
-    /// Available seasons on disk (for validation)
-    available_seasons: Vec<u8>,
-}
-
-impl SeriesOrganizer {
-    /// Create a new SeriesOrganizer for a specific series folder
-    pub fn new(series_path: PathBuf, available_seasons: Vec<u8>) -> Self {
-        Self {
-            series_path,
-            available_seasons,
-        }
-    }
-
-    /// Organize series extras into appropriate subdirectories
-    ///
-    /// This method:
-    /// 1. Creates subdirectories for each content category if they don't exist
-    /// 2. Moves converted files to their appropriate subdirectories
-    /// 3. Supports both series-level extras (no season) and season-specific extras
-    pub async fn organize_extras(
-        &self,
-        conversions: Vec<ConversionResult>,
-        season: Option<u8>,
-    ) -> Result<usize, OrganizerError> {
-        // Validate that the season exists on disk if specified
-        if let Some(s) = season
-            && !self.available_seasons.contains(&s)
-        {
-            warn!(
-                "Skipping organization for non-existent season {} at {:?}",
-                s, self.series_path
-            );
-            return Ok(0);
-        }
-
-        info!(
-            "Organizing {} files for series at {:?}, season: {:?}",
-            conversions.len(),
-            self.series_path,
-            season
-        );
-
-        // Group conversions by category
-        let mut files_by_category: std::collections::HashMap<ContentCategory, Vec<PathBuf>> =
-            std::collections::HashMap::new();
-
-        for conversion in conversions {
-            if !conversion.success {
-                warn!("Skipping failed conversion: {:?}", conversion.input_path);
-                continue;
-            }
-
-            // Verify the output file actually exists before trying to move it
-            if !conversion.output_path.exists() {
-                warn!(
-                    "Skipping conversion with missing output file: {:?}",
-                    conversion.output_path
-                );
-                continue;
-            }
-
-            files_by_category
-                .entry(conversion.category)
-                .or_default()
-                .push(conversion.output_path);
-        }
-
-        // Move files to their subdirectories
-        let mut category_counters: HashMap<ContentCategory, usize> = HashMap::new();
-        let mut placed = 0;
-        for (category, files) in files_by_category {
-            let subdir = self.ensure_subdirectory(category, season).await?;
-
-            for file_path in files {
-                let counter = category_counters.entry(category).or_insert(0);
-                *counter += 1;
-                let n = *counter;
-                let dest_filename = normalize_filename(&file_path, category, n);
-                if dest_filename.is_empty() {
-                    warn!(
-                        "Skipping file with no valid filename component: {:?}",
-                        file_path
-                    );
-                    continue;
-                }
-                self.move_file(&file_path, &subdir, &dest_filename).await?;
-                move_sibling_subtitles(&file_path, &subdir).await;
-                placed += 1;
-            }
-        }
-
-        info!(
-            "Organization complete for series at {:?}, season: {:?}",
-            self.series_path, season
-        );
-        Ok(placed)
-    }
-
-    /// Organize Season 0 special episodes with Sonarr-compatible naming
-    ///
-    /// This method:
-    /// 1. Creates a specials folder (default: "Season 00", configurable via folder_name)
-    /// 2. Formats filenames as "{Series Name} - S00E{num} - {title}.mkv" (Sonarr pattern)
-    /// 3. Zero-pads episode numbers using aired_episode_number from TVDB
-    /// 4. Sanitizes filenames to remove Windows-invalid characters
-    /// 5. Skips files when target already exists
-    ///
-    /// # Arguments
-    /// * `series_name` - Name of the series for filename formatting
-    /// * `specials` - List of special episodes to organize
-    /// * `folder_name` - Name of the folder for specials (e.g., "Specials", "Season 00")
-    ///
-    /// # Requirements
-    /// Validates: 7.1, 7.2, 7.3, 7.5
-    pub async fn organize_specials(
-        &self,
-        series_name: &str,
-        specials: Vec<SpecialEpisode>,
-        folder_name: &str,
-    ) -> Result<usize, OrganizerError> {
-        if specials.is_empty() {
-            debug!("No specials to organize");
-            return Ok(0);
-        }
-
-        info!(
-            "Organizing {} special episodes for series at {:?} into folder '{}'",
-            specials.len(),
-            self.series_path,
-            folder_name
-        );
-
-        let specials_dir = self.series_path.join(folder_name);
-        tokio::fs::create_dir_all(&specials_dir)
-            .await
-            .map_err(|e| {
-                OrganizerError::SubdirectoryCreation(format!(
-                    "Failed to create {} folder: {}",
-                    folder_name, e
-                ))
-            })?;
-
-        let mut placed = 0;
-        for special in specials {
-            if let Some(local_path) = special.local_path {
-                // Sanitize both series name and episode title for filename safety
-                let sanitized_series = Self::sanitize_filename(series_name);
-                let sanitized_title = Self::sanitize_filename(&special.title);
-
-                // Sonarr-compatible naming: "{series_title} - S00E{episode_number:02} - {sanitized_title}.mkv"
-                // Use aired_episode_number from TVDB (stored in episode_number field)
-                let filename = format!(
-                    "{} - S00E{:02} - {}.mkv",
-                    sanitized_series, special.episode_number, sanitized_title
-                );
-
-                let target_path = specials_dir.join(&filename);
-
-                // Skip if target already exists (Requirement 7.5)
-                if target_path.exists() {
-                    info!(
-                        "Skipping special episode, target already exists: {:?}",
-                        target_path
-                    );
-                    continue;
-                }
-
-                debug!(
-                    "Moving special episode: {:?} -> {:?}",
-                    local_path, target_path
-                );
-
-                // Try rename first (fast, atomic), but fall back to copy+delete for cross-drive moves
-                match tokio::fs::rename(&local_path, &target_path).await {
-                    Ok(_) => {
-                        info!("Moved special episode to: {:?}", target_path);
-                    }
-                    Err(e) if e.raw_os_error() == Some(17) => {
-                        // Error 17 on Windows: cross-drive move
-                        debug!(
-                            "Cross-drive move detected, using copy+delete: {:?} -> {:?}",
-                            local_path, target_path
-                        );
-
-                        tokio::fs::copy(&local_path, &target_path)
-                            .await
-                            .map_err(|e| {
-                                OrganizerError::FileMove(format!(
-                                    "Failed to copy {:?} to {:?}: {}",
-                                    local_path, target_path, e
-                                ))
-                            })?;
-
-                        tokio::fs::remove_file(&local_path).await.map_err(|e| {
-                            OrganizerError::FileMove(format!(
-                                "Failed to delete source file {:?} after copy: {}",
-                                local_path, e
-                            ))
-                        })?;
-
-                        info!("Copied and deleted special episode to: {:?}", target_path);
-                    }
-                    Err(e) => {
-                        return Err(OrganizerError::FileMove(format!(
-                            "Failed to move {:?} to {:?}: {}",
-                            local_path, target_path, e
-                        )));
-                    }
-                }
-            }
-            placed += 1;
-        }
-
-        info!("Special episodes organization complete");
-        Ok(placed)
-    }
-
-    /// Ensure a subdirectory exists for the given content category
     /// Resolve the on-disk season folder for a given season number.
     ///
     /// Checks common naming variants (e.g. "Season 2", "Season 02") and returns
@@ -494,103 +366,120 @@ impl SeriesOrganizer {
         ];
 
         for candidate in &candidates {
-            let path = self.series_path.join(candidate);
+            let path = self.root.join(candidate);
             if path.is_dir() {
                 return path;
             }
         }
 
-        // No existing folder found — use zero-padded format as default
-        self.series_path.join(format!("Season {:02}", season))
+        self.root.join(format!("Season {:02}", season))
     }
+}
 
-    async fn ensure_subdirectory(
-        &self,
-        category: ContentCategory,
-        season: Option<u8>,
-    ) -> Result<PathBuf, OrganizerError> {
-        let subdir_name = category.subdirectory();
+/// Move a file to the target directory with the given destination filename.
+async fn move_file(
+    source: &Path,
+    dest_dir: &Path,
+    dest_filename: &str,
+) -> Result<(), OrganizerError> {
+    let dest_path = dest_dir.join(dest_filename);
 
-        let subdir_path = if let Some(s) = season {
-            // Use the existing season folder on disk if present
-            self.resolve_season_folder(s).join(subdir_name)
-        } else {
-            // Series-level subdirectory
-            self.series_path.join(subdir_name)
-        };
+    debug!("Moving file: {:?} -> {:?}", source, dest_path);
 
-        debug!("Ensuring subdirectory exists: {:?}", subdir_path);
+    // Try rename first (fast, atomic), but fall back to copy+delete for cross-drive moves
+    match fs::rename(source, &dest_path).await {
+        Ok(_) => {
+            info!("Moved file to: {:?}", dest_path);
+            Ok(())
+        }
+        Err(e) if e.raw_os_error() == Some(17) => {
+            // Error 17 on Windows: "The system cannot move the file to a different disk drive"
+            debug!(
+                "Cross-drive move detected, using copy+delete: {:?} -> {:?}",
+                source, dest_path
+            );
 
-        if !subdir_path.exists() {
-            fs::create_dir_all(&subdir_path).await.map_err(|e| {
-                OrganizerError::SubdirectoryCreation(format!(
-                    "Failed to create {:?}: {}",
-                    subdir_path, e
+            fs::copy(source, &dest_path).await.map_err(|e| {
+                OrganizerError::FileMove(format!(
+                    "Failed to copy {:?} to {:?}: {}",
+                    source, dest_path, e
                 ))
             })?;
-            info!("Created subdirectory: {:?}", subdir_path);
+
+            fs::remove_file(source).await.map_err(|e| {
+                OrganizerError::FileMove(format!(
+                    "Failed to delete source file {:?} after copy: {}",
+                    source, e
+                ))
+            })?;
+
+            info!("Copied and deleted file to: {:?}", dest_path);
+            Ok(())
         }
-
-        Ok(subdir_path)
+        Err(e) => Err(OrganizerError::FileMove(format!(
+            "Failed to move {:?} to {:?}: {}",
+            source, dest_path, e
+        ))),
     }
+}
 
-    /// Move a file to the target subdirectory with the given destination filename
-    async fn move_file(
-        &self,
-        source: &Path,
-        dest_dir: &Path,
-        dest_filename: &str,
-    ) -> Result<(), OrganizerError> {
-        let dest_path = dest_dir.join(dest_filename);
+#[cfg(test)]
+fn movie_organizer(path: PathBuf) -> Organizer {
+    Organizer::for_movie(&MovieEntry {
+        path,
+        title: "Movie".to_string(),
+        year: 2020,
+    })
+}
 
-        debug!("Moving file: {:?} -> {:?}", source, dest_path);
+#[cfg(test)]
+fn series_organizer_named(title: &str, path: PathBuf, seasons: Vec<u8>) -> Organizer {
+    Organizer::for_series(&SeriesEntry {
+        path,
+        title: title.to_string(),
+        year: Some(2008),
+        seasons,
+    })
+}
 
-        // Try rename first (fast, atomic), but fall back to copy+delete for cross-drive moves
-        match fs::rename(source, &dest_path).await {
-            Ok(_) => {
-                info!("Moved file to: {:?}", dest_path);
-                Ok(())
-            }
-            Err(e) if e.raw_os_error() == Some(17) => {
-                // Error 17 on Windows: "The system cannot move the file to a different disk drive"
-                // Fall back to copy + delete
-                debug!(
-                    "Cross-drive move detected, using copy+delete: {:?} -> {:?}",
-                    source, dest_path
-                );
+#[cfg(test)]
+fn series_organizer(path: PathBuf, seasons: Vec<u8>) -> Organizer {
+    series_organizer_named("Breaking Bad", path, seasons)
+}
 
-                fs::copy(source, &dest_path).await.map_err(|e| {
-                    OrganizerError::FileMove(format!(
-                        "Failed to copy {:?} to {:?}: {}",
-                        source, dest_path, e
-                    ))
-                })?;
+#[cfg(test)]
+fn scope(season: Option<u8>) -> ExtrasScope {
+    season.map_or(ExtrasScope::Item, ExtrasScope::Season)
+}
 
-                fs::remove_file(source).await.map_err(|e| {
-                    OrganizerError::FileMove(format!(
-                        "Failed to delete source file {:?} after copy: {}",
-                        source, e
-                    ))
-                })?;
-
-                info!("Copied and deleted file to: {:?}", dest_path);
-                Ok(())
-            }
-            Err(e) => Err(OrganizerError::FileMove(format!(
-                "Failed to move {:?} to {:?}: {}",
-                source, dest_path, e
-            ))),
-        }
+#[cfg(test)]
+fn special_entry(url: &str, episode_number: u8, title: &str) -> ExtrasEntry {
+    ExtrasEntry {
+        candidate: crate::models::VideoSource {
+            url: url.to_string(),
+            source_type: crate::models::SourceType::TheTVDB,
+            category: ContentCategory::Featurette,
+            title: format!("S00E{:02} - {}", episode_number, title),
+            season_number: Some(0),
+            duration_secs: None,
+        },
+        special: Some(crate::models::SpecialNaming {
+            episode_number,
+            title: title.to_string(),
+        }),
     }
+}
 
-    /// Sanitize filename by removing invalid characters
-    fn sanitize_filename(name: &str) -> String {
-        name.chars()
-            .map(|c| match c {
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                _ => c,
-            })
-            .collect()
+#[cfg(test)]
+fn special_conversion(path: PathBuf, url: &str) -> ConversionResult {
+    ConversionResult {
+        input_path: path.clone(),
+        output_path: path,
+        category: ContentCategory::Featurette,
+        season_number: Some(0),
+        source_url: url.to_string(),
+        success: true,
+        error: None,
     }
 }
 
@@ -605,9 +494,9 @@ mod tests {
         let movie_path = temp.path().join("Movie (2020)");
         fs::create_dir(&movie_path).await.unwrap();
 
-        let organizer = Organizer::new(movie_path.clone());
+        let organizer = movie_organizer(movie_path.clone());
         let subdir = organizer
-            .ensure_subdirectory(ContentCategory::Trailer)
+            .ensure_subdirectory(ContentCategory::Trailer, ExtrasScope::Item)
             .await
             .unwrap();
 
@@ -624,9 +513,9 @@ mod tests {
         let trailers_dir = movie_path.join("trailers");
         fs::create_dir(&trailers_dir).await.unwrap();
 
-        let organizer = Organizer::new(movie_path.clone());
+        let organizer = movie_organizer(movie_path.clone());
         let subdir = organizer
-            .ensure_subdirectory(ContentCategory::Trailer)
+            .ensure_subdirectory(ContentCategory::Trailer, ExtrasScope::Item)
             .await
             .unwrap();
 
@@ -646,9 +535,7 @@ mod tests {
         let source_file = temp.path().join("test_trailer.mp4");
         fs::write(&source_file, b"test content").await.unwrap();
 
-        let organizer = Organizer::new(movie_path.clone());
-        organizer
-            .move_file(&source_file, &trailers_dir, "test_trailer.mp4")
+        move_file(&source_file, &trailers_dir, "test_trailer.mp4")
             .await
             .unwrap();
 
@@ -680,6 +567,7 @@ mod tests {
                 output_path: trailer_file.clone(),
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -688,13 +576,17 @@ mod tests {
                 output_path: featurette_file.clone(),
                 category: ContentCategory::Featurette,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
         ];
 
-        let organizer = Organizer::new(movie_path.clone());
-        let placed = organizer.organize(conversions).await.unwrap();
+        let organizer = movie_organizer(movie_path.clone());
+        let placed = organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .unwrap();
         assert_eq!(placed, 2);
 
         // Verify subdirectories were created
@@ -724,6 +616,7 @@ mod tests {
                 output_path: success_file.clone(),
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -732,13 +625,17 @@ mod tests {
                 output_path: temp_dir.join("failed.mp4"),
                 category: ContentCategory::Featurette,
                 season_number: None,
+                source_url: String::new(),
                 success: false,
                 error: Some("Conversion failed".to_string()),
             },
         ];
 
-        let organizer = Organizer::new(movie_path.clone());
-        organizer.organize(conversions).await.unwrap();
+        let organizer = movie_organizer(movie_path.clone());
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .unwrap();
 
         // Only successful conversion should be organized
         assert!(movie_path.join("trailers").exists());
@@ -774,6 +671,7 @@ mod tests {
                 output_path: trailer,
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -782,6 +680,7 @@ mod tests {
                 output_path: featurette,
                 category: ContentCategory::Featurette,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -790,6 +689,7 @@ mod tests {
                 output_path: behind,
                 category: ContentCategory::BehindTheScenes,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -798,13 +698,17 @@ mod tests {
                 output_path: deleted,
                 category: ContentCategory::DeletedScene,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
         ];
 
-        let organizer = Organizer::new(movie_path.clone());
-        organizer.organize(conversions).await.unwrap();
+        let organizer = movie_organizer(movie_path.clone());
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .unwrap();
 
         // Verify all subdirectories were created
         assert!(movie_path.join("trailers").exists());
@@ -838,12 +742,16 @@ mod tests {
             output_path: trailer_file.clone(),
             category: ContentCategory::Trailer,
             season_number: None,
+            source_url: String::new(),
             success: true,
             error: None,
         }];
 
-        let organizer = SeriesOrganizer::new(series_path.clone(), vec![]);
-        organizer.organize_extras(conversions, None).await.unwrap();
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .unwrap();
 
         // Verify series-level subdirectory was created
         assert!(series_path.join("trailers").exists());
@@ -870,13 +778,14 @@ mod tests {
             output_path: behind_file.clone(),
             category: ContentCategory::BehindTheScenes,
             season_number: None,
+            source_url: String::new(),
             success: true,
             error: None,
         }];
 
-        let organizer = SeriesOrganizer::new(series_path.clone(), vec![1]);
+        let organizer = series_organizer(series_path.clone(), vec![1]);
         organizer
-            .organize_extras(conversions, Some(1))
+            .place(ExtrasScope::Season(1), &[], conversions, "Specials")
             .await
             .unwrap();
 
@@ -901,21 +810,16 @@ mod tests {
         let special_file = temp_dir.join("special.mp4");
         fs::write(&special_file, b"special content").await.unwrap();
 
-        let specials = vec![SpecialEpisode {
-            episode_number: 1,
-            title: "Pilot".to_string(),
-            air_date: None,
-            url: None,
-            local_path: Some(special_file.clone()),
-            tvdb_id: None,
-        }];
+        let entries = vec![special_entry("https://tvdb/ep1", 1, "Pilot")];
+        let conversions = vec![special_conversion(special_file, "https://tvdb/ep1")];
 
-        let organizer = SeriesOrganizer::new(series_path.clone(), vec![]);
-        organizer
-            .organize_specials("Breaking Bad", specials, "Season 00")
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        let placed = organizer
+            .place(ExtrasScope::Specials, &entries, conversions, "Season 00")
             .await
             .unwrap();
 
+        assert_eq!(placed, 1);
         // Verify Season 00 folder was created
         assert!(series_path.join("Season 00").exists());
         // Updated to .mkv extension (Sonarr-compatible)
@@ -947,21 +851,17 @@ mod tests {
         let special_file = temp_dir.join("special.mp4");
         fs::write(&special_file, b"new content").await.unwrap();
 
-        let specials = vec![SpecialEpisode {
-            episode_number: 1,
-            title: "Pilot".to_string(),
-            air_date: None,
-            url: None,
-            local_path: Some(special_file.clone()),
-            tvdb_id: None,
-        }];
+        let entries = vec![special_entry("https://tvdb/ep1", 1, "Pilot")];
+        let conversions = vec![special_conversion(special_file.clone(), "https://tvdb/ep1")];
 
-        let organizer = SeriesOrganizer::new(series_path.clone(), vec![]);
-        organizer
-            .organize_specials("Breaking Bad", specials, "Season 00")
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        let placed = organizer
+            .place(ExtrasScope::Specials, &entries, conversions, "Season 00")
             .await
             .unwrap();
 
+        // Skipped existing target is not counted
+        assert_eq!(placed, 0);
         // Verify the existing file was not overwritten
         let content = fs::read_to_string(&existing_target).await.unwrap();
         assert_eq!(content, "existing content");
@@ -971,20 +871,151 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_series_organizer_sanitize_filename() {
+    async fn test_specials_pair_by_source_url_not_order() {
+        let temp = TempDir::new().unwrap();
+        let series_path = temp.path().join("Breaking Bad (2008)");
+        fs::create_dir(&series_path).await.unwrap();
+
+        let temp_dir = temp.path().join("tmp_downloads");
+        fs::create_dir(&temp_dir).await.unwrap();
+
+        let first = temp_dir.join("first.mp4");
+        let second = temp_dir.join("second.mp4");
+        fs::write(&first, b"first").await.unwrap();
+        fs::write(&second, b"second").await.unwrap();
+
+        let entries = vec![
+            special_entry("https://tvdb/ep1", 1, "Pilot"),
+            special_entry("https://tvdb/ep2", 2, "Cat's in the Bag"),
+        ];
+        // Conversions arrive in the opposite order from the entries.
+        let conversions = vec![
+            special_conversion(second, "https://tvdb/ep2"),
+            special_conversion(first, "https://tvdb/ep1"),
+        ];
+
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        let placed = organizer
+            .place(ExtrasScope::Specials, &entries, conversions, "Specials")
+            .await
+            .unwrap();
+
+        assert_eq!(placed, 2);
+        assert!(
+            series_path
+                .join("Specials/Breaking Bad - S00E01 - Pilot.mkv")
+                .exists()
+        );
+        assert!(
+            series_path
+                .join("Specials/Breaking Bad - S00E02 - Cat's in the Bag.mkv")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_specials_pairing_survives_missing_conversion() {
+        let temp = TempDir::new().unwrap();
+        let series_path = temp.path().join("Breaking Bad (2008)");
+        fs::create_dir(&series_path).await.unwrap();
+
+        let temp_dir = temp.path().join("tmp_downloads");
+        fs::create_dir(&temp_dir).await.unwrap();
+
+        let second = temp_dir.join("second.mp4");
+        fs::write(&second, b"second").await.unwrap();
+
+        let entries = vec![
+            special_entry("https://tvdb/ep1", 1, "Pilot"),
+            special_entry("https://tvdb/ep2", 2, "Cat's in the Bag"),
+        ];
+        // Episode 1's download failed, so only episode 2 produced a conversion.
+        let conversions = vec![special_conversion(second, "https://tvdb/ep2")];
+
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        let placed = organizer
+            .place(ExtrasScope::Specials, &entries, conversions, "Specials")
+            .await
+            .unwrap();
+
+        assert_eq!(placed, 1);
+        assert!(
+            series_path
+                .join("Specials/Breaking Bad - S00E02 - Cat's in the Bag.mkv")
+                .exists()
+        );
+        assert!(
+            !series_path
+                .join("Specials/Breaking Bad - S00E01 - Pilot.mkv")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_specials_skip_conversion_without_matching_entry() {
+        let temp = TempDir::new().unwrap();
+        let series_path = temp.path().join("Breaking Bad (2008)");
+        fs::create_dir(&series_path).await.unwrap();
+
+        let temp_dir = temp.path().join("tmp_downloads");
+        fs::create_dir(&temp_dir).await.unwrap();
+        let orphan = temp_dir.join("orphan.mp4");
+        fs::write(&orphan, b"orphan").await.unwrap();
+
+        let entries = vec![special_entry("https://tvdb/ep1", 1, "Pilot")];
+        let conversions = vec![special_conversion(orphan.clone(), "https://tvdb/unknown")];
+
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        let placed = organizer
+            .place(ExtrasScope::Specials, &entries, conversions, "Specials")
+            .await
+            .unwrap();
+
+        assert_eq!(placed, 0);
+        assert!(orphan.exists());
+        assert!(!series_path.join("Specials").exists());
+    }
+
+    #[tokio::test]
+    async fn test_specials_move_subtitle_sidecar() {
+        let temp = TempDir::new().unwrap();
+        let series_path = temp.path().join("Breaking Bad (2008)");
+        fs::create_dir(&series_path).await.unwrap();
+
+        let temp_dir = temp.path().join("tmp_downloads");
+        fs::create_dir(&temp_dir).await.unwrap();
+        let special_file = temp_dir.join("special.mp4");
+        let subtitle = temp_dir.join("special.en.vtt");
+        fs::write(&special_file, b"special").await.unwrap();
+        fs::write(&subtitle, b"WEBVTT\n").await.unwrap();
+
+        let entries = vec![special_entry("https://tvdb/ep1", 1, "Pilot")];
+        let conversions = vec![special_conversion(special_file, "https://tvdb/ep1")];
+
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        organizer
+            .place(ExtrasScope::Specials, &entries, conversions, "Specials")
+            .await
+            .unwrap();
+
+        assert!(series_path.join("Specials/special.en.vtt").exists());
+    }
+
+    #[test]
+    fn test_sanitize_filename_series_titles() {
         let test_cases = vec![
             ("Normal Title", "Normal Title"),
-            ("Title: With Colon", "Title_ With Colon"),
-            ("Title/With/Slashes", "Title_With_Slashes"),
-            ("Title*With?Asterisk", "Title_With_Asterisk"),
-            ("Title\"With\"Quotes", "Title_With_Quotes"),
-            ("Title<With>Brackets", "Title_With_Brackets"),
-            ("Title|With|Pipe", "Title_With_Pipe"),
-            ("Title\\With\\Backslash", "Title_With_Backslash"),
+            ("Title: With Colon", "Title- With Colon"),
+            ("Title/With/Slashes", "Title-With-Slashes"),
+            ("Title*With?Asterisk", "Title-WithAsterisk"),
+            ("Title\"With\"Quotes", "Title'With'Quotes"),
+            ("Title<With>Brackets", "Title-With-Brackets"),
+            ("Title|With|Pipe", "Title-With-Pipe"),
+            ("Title\\With\\Backslash", "Title-With-Backslash"),
         ];
 
         for (input, expected) in test_cases {
-            let result = SeriesOrganizer::sanitize_filename(input);
+            let result = sanitize_filename(input);
             assert_eq!(result, expected, "Failed for input: {}", input);
         }
     }
@@ -1010,6 +1041,7 @@ mod tests {
                 output_path: trailer,
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -1018,13 +1050,17 @@ mod tests {
                 output_path: interview,
                 category: ContentCategory::Interview,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
         ];
 
-        let organizer = SeriesOrganizer::new(series_path.clone(), vec![]);
-        organizer.organize_extras(conversions, None).await.unwrap();
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .unwrap();
 
         assert!(series_path.join("trailers/trailer.mp4").exists());
         assert!(series_path.join("interviews/interview.mp4").exists());
@@ -1048,6 +1084,7 @@ mod tests {
                 output_path: success_file.clone(),
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -1056,13 +1093,17 @@ mod tests {
                 output_path: temp_dir.join("failed.mp4"),
                 category: ContentCategory::Featurette,
                 season_number: None,
+                source_url: String::new(),
                 success: false,
                 error: Some("Conversion failed".to_string()),
             },
         ];
 
-        let organizer = SeriesOrganizer::new(series_path.clone(), vec![]);
-        organizer.organize_extras(conversions, None).await.unwrap();
+        let organizer = series_organizer(series_path.clone(), vec![]);
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .unwrap();
 
         assert!(series_path.join("trailers/success.mp4").exists());
         assert!(!series_path.join("featurettes").exists());
@@ -1089,14 +1130,15 @@ mod tests {
             output_path: file.clone(),
             category: ContentCategory::Trailer,
             season_number: None,
+            source_url: String::new(),
             success: true,
             error: None,
         }];
 
         // Try to organize for Season 5 (which doesn't exist)
-        let organizer = SeriesOrganizer::new(series_path.clone(), vec![1]);
+        let organizer = series_organizer(series_path.clone(), vec![1]);
         organizer
-            .organize_extras(conversions, Some(5))
+            .place(ExtrasScope::Season(5), &[], conversions, "Specials")
             .await
             .unwrap();
 
@@ -1204,6 +1246,7 @@ mod tests {
                 output_path: file1,
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -1212,13 +1255,17 @@ mod tests {
                 output_path: file2,
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
         ];
 
-        let organizer = Organizer::new(movie_path.clone());
-        organizer.organize(conversions).await.expect("organize");
+        let organizer = movie_organizer(movie_path.clone());
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .expect("organize");
 
         // Both should be renamed to Trailer #1.mp4 and Trailer #2.mp4
         let trailers_dir = movie_path.join("trailers");
@@ -1245,12 +1292,16 @@ mod tests {
             output_path: file,
             category: ContentCategory::Trailer,
             season_number: None,
+            source_url: String::new(),
             success: true,
             error: None,
         }];
 
-        let organizer = Organizer::new(movie_path.clone());
-        organizer.organize(conversions).await.expect("organize");
+        let organizer = movie_organizer(movie_path.clone());
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .expect("organize");
 
         // Descriptive filename should be preserved
         assert!(movie_path.join("trailers/Official Trailer.mp4").exists());
@@ -1278,6 +1329,7 @@ mod tests {
                 output_path: file1,
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -1286,16 +1338,17 @@ mod tests {
                 output_path: file2,
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
         ];
 
-        let organizer = SeriesOrganizer::new(series_path.clone(), vec![]);
+        let organizer = series_organizer(series_path.clone(), vec![]);
         organizer
-            .organize_extras(conversions, None)
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
             .await
-            .expect("organize_extras");
+            .expect("organize");
 
         let trailers_dir = series_path.join("trailers");
         assert!(trailers_dir.join("Trailer #1.mp4").exists());
@@ -1333,6 +1386,7 @@ mod tests {
                 output_path: file1.clone(),
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
@@ -1341,13 +1395,17 @@ mod tests {
                 output_path: file2.clone(),
                 category: ContentCategory::Trailer,
                 season_number: None,
+                source_url: String::new(),
                 success: true,
                 error: None,
             },
         ];
 
-        let organizer = Organizer::new(movie_path.clone());
-        organizer.organize(conversions).await.expect("organize");
+        let organizer = movie_organizer(movie_path.clone());
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .expect("organize");
 
         // Renamed files exist at destination
         let trailers_dir = movie_path.join("trailers");
@@ -1376,12 +1434,16 @@ mod tests {
             output_path: video.clone(),
             category: ContentCategory::Trailer,
             season_number: None,
+            source_url: String::new(),
             success: true,
             error: None,
         }];
 
-        let organizer = Organizer::new(movie_path.clone());
-        organizer.organize(conversions).await.unwrap();
+        let organizer = movie_organizer(movie_path.clone());
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .unwrap();
 
         let trailers_dir = movie_path.join("trailers");
         // Video was moved (descriptive name preserved)
@@ -1414,12 +1476,16 @@ mod tests {
             output_path: video.clone(),
             category: ContentCategory::Trailer,
             season_number: None,
+            source_url: String::new(),
             success: true,
             error: None,
         }];
 
-        let organizer = Organizer::new(movie_path.clone());
-        organizer.organize(conversions).await.unwrap();
+        let organizer = movie_organizer(movie_path.clone());
+        organizer
+            .place(ExtrasScope::Item, &[], conversions, "Specials")
+            .await
+            .unwrap();
 
         let trailers_dir = movie_path.join("trailers");
         // Video was renamed to normalized form
@@ -1498,8 +1564,10 @@ mod property_tests {
                 let movie_path = temp.path().join("Movie (2020)");
                 tokio::fs::create_dir(&movie_path).await.unwrap();
 
-                let organizer = Organizer::new(movie_path.clone());
-                let subdir = organizer.ensure_subdirectory(category).await.unwrap();
+                let organizer = movie_organizer(movie_path.clone());
+                let subdir = organizer.ensure_subdirectory(category, ExtrasScope::Item)
+                    .await
+                    .unwrap();
 
                 // Verify subdirectory was created
                 prop_assert!(subdir.exists());
@@ -1547,13 +1615,17 @@ mod property_tests {
                     input_path: temp_dir.join("extra.mp4"),
                     output_path: file,
                     category: ContentCategory::Trailer,
-                season_number: None,
+                    season_number: None,
+                    source_url: String::new(),
                     success: true,
                     error: None,
                 }];
 
-                let organizer = SeriesOrganizer::new(series_path.clone(), available_seasons);
-                organizer.organize_extras(conversions, season).await.unwrap();
+                let organizer = series_organizer(series_path.clone(), available_seasons);
+                organizer
+                    .place(scope(season), &[], conversions, "Specials")
+                    .await
+                    .unwrap();
 
                 // Verify file was organized in correct location
                 let expected_path = if let Some(s) = season {
@@ -1613,12 +1685,16 @@ mod property_tests {
                     output_path: file,
                     category,
                     season_number: None,
+                    source_url: String::new(),
                     success: true,
                     error: None,
                 }];
 
-                let organizer = SeriesOrganizer::new(series_path.clone(), available_seasons);
-                organizer.organize_extras(conversions, season).await.unwrap();
+                let organizer = series_organizer(series_path.clone(), available_seasons);
+                organizer
+                    .place(scope(season), &[], conversions, "Specials")
+                    .await
+                    .unwrap();
 
                 // Verify file was organized in correct subdirectory
                 let expected_subdir = category.subdirectory();
@@ -1655,23 +1731,20 @@ mod property_tests {
                 let file = temp_dir.join("special.mp4");
                 tokio::fs::write(&file, b"content").await.unwrap();
 
-                let specials = vec![SpecialEpisode {
-                    episode_number: episode_num,
-                    title: title.clone(),
-                    air_date: None,
-                    url: None,
-                    local_path: Some(file),
-                    tvdb_id: None,
-                }];
+                let entries = vec![special_entry("https://tvdb/ep", episode_num, &title)];
+                let conversions = vec![special_conversion(file, "https://tvdb/ep")];
 
-                let organizer = SeriesOrganizer::new(series_path.clone(), vec![]);
-                organizer.organize_specials("TestSeries", specials, "Season 00").await.unwrap();
+                let organizer = series_organizer_named("TestSeries", series_path.clone(), vec![]);
+                organizer
+                    .place(ExtrasScope::Specials, &entries, conversions, "Season 00")
+                    .await
+                    .unwrap();
 
                 // Verify Season 00 folder exists
                 prop_assert!(series_path.join("Season 00").exists());
 
                 // Verify file naming format: "Series Name - S00E{num} - {title}.mkv" (Sonarr-compatible)
-                let sanitized_title = SeriesOrganizer::sanitize_filename(&title);
+                let sanitized_title = sanitize_filename(&title);
                 let expected_filename = format!(
                     "TestSeries - S00E{:02} - {}.mkv",
                     episode_num, sanitized_title
@@ -1711,18 +1784,17 @@ mod property_tests {
                 let source_file = temp_dir.join("special.mp4");
                 tokio::fs::write(&source_file, b"content").await.unwrap();
 
-                let specials = vec![SpecialEpisode {
+                let entries = vec![special_entry(
+                    "https://tvdb/ep",
                     episode_number,
-                    title: episode_title.clone(),
-                    air_date: None,
-                    url: None,
-                    local_path: Some(source_file),
-                    tvdb_id: None,
-                }];
+                    &episode_title,
+                )];
+                let conversions = vec![special_conversion(source_file, "https://tvdb/ep")];
 
-                let organizer = SeriesOrganizer::new(series_path.clone(), vec![]);
+                let organizer =
+                    series_organizer_named(&series_title, series_path.clone(), vec![]);
                 organizer
-                    .organize_specials(&series_title, specials, folder_name)
+                    .place(ExtrasScope::Specials, &entries, conversions, folder_name)
                     .await
                     .unwrap();
 
@@ -1732,8 +1804,8 @@ mod property_tests {
                 prop_assert!(specials_dir.is_dir());
 
                 // Requirement 7.2: File naming pattern is {series_title} - S00E{episode_number:02} - {sanitized_title}.mkv
-                let sanitized_series = SeriesOrganizer::sanitize_filename(&series_title);
-                let sanitized_title = SeriesOrganizer::sanitize_filename(&episode_title);
+                let sanitized_series = sanitize_filename(&series_title);
+                let sanitized_title = sanitize_filename(&episode_title);
                 let expected_filename = format!(
                     "{} - S00E{:02} - {}.mkv",
                     sanitized_series, episode_number, sanitized_title
@@ -1760,7 +1832,7 @@ mod property_tests {
             // Generate strings that may contain Windows-invalid characters
             input in "[\u{0020}-\u{007E}]{1,100}",
         ) {
-            let sanitized = SeriesOrganizer::sanitize_filename(&input);
+            let sanitized = sanitize_filename(&input);
 
             // Property 1: Sanitized output SHALL contain none of the Windows-invalid characters
             let invalid_chars = ['\\', '/', ':', '*', '?', '"', '<', '>', '|'];

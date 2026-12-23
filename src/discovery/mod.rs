@@ -22,6 +22,7 @@ mod tmdb;
 mod tvdb;
 mod vimeo;
 mod youtube;
+mod ytdlp;
 
 // Re-export public API
 pub use fuzzy_matching::FuzzyMatcher;

@@ -20,6 +20,10 @@ _Avoid_: provider type
 A video that a source type proposes as an extra for one library item, with its category and, where known, duration.
 _Avoid_: result, hit, video
 
+**Search hit**:
+A raw video record returned by a platform search before a Source turns it into a Candidate, carrying its URL, title, and where known, duration and resolution.
+_Avoid_: result, video, raw candidate
+
 **Library item**:
 A movie or a series, as the unit the pipeline processes from discovery to placement.
 _Avoid_: entry, media object, record

@@ -126,6 +126,7 @@ impl Converter {
                         output_path: final_output_path.clone(),
                         category: download.source.category,
                         season_number: download.source.season_number,
+                        source_url: download.source.url.clone(),
                         success: false,
                         error: Some(format!("Failed to rename output: {}", e)),
                     };
@@ -143,6 +144,7 @@ impl Converter {
                     output_path: final_output_path.clone(),
                     category: download.source.category,
                     season_number: download.source.season_number,
+                    source_url: download.source.url.clone(),
                     success: true,
                     error: None,
                 }
@@ -167,6 +169,7 @@ impl Converter {
                     output_path: final_output_path.clone(),
                     category: download.source.category,
                     season_number: download.source.season_number,
+                    source_url: download.source.url.clone(),
                     success: false,
                     error: Some(e.to_string()),
                 }
